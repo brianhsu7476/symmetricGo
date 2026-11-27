@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>對稱棋・我的對局</title>
+<style>
+  :root { --bg: #f4efe6; --panel: #fffaf2; --text: #2b2620; --muted: #7a6f62; --accent: #2f7d5b; --border: #d8cbb6; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font-family: system-ui, "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 16px; }
+  h1 { margin: 0 0 4px; font-size: 1.5rem; }
+  a { color: var(--accent); }
+  .top { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+  .tabs { display: flex; gap: 6px; margin: 14px 0 10px; }
+  .tabs button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid var(--border); background: #fff; cursor: pointer; }
+  .tabs button.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+  .stats { display: flex; gap: 18px; flex-wrap: wrap; margin-bottom: 10px; }
+  .stats div b { font-size: 1.3rem; display: block; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: .92rem; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid #eadfcd; text-align: left; white-space: nowrap; }
+  th { font-size: .82rem; color: var(--muted); font-weight: 600; }
+  td.num, th.num { text-align: right; }
+  .win { color: #1e7a4c; font-weight: 600; }
+  .loss { color: #b03a2e; font-weight: 600; }
+  .muted { color: var(--muted); }
+  .filters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; font-size: .9rem; }
+  select { font: inherit; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--border); background: #fff; }
+  .me { background: #fff3c4; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <h1>對稱棋</h1>
+    <span><a href="index.html">← 回到棋盤</a></span>
+  </div>
+  <div id="who" class="muted"></div>
+  <div class="tabs">
+    <button id="tabMine" class="on">我的對局</button>
+    <button id="tabBoard">排行榜</button>
+  </div>
+  <div class="card" id="mine">
+    <div class="stats" id="myStats"></div>
+    <div class="filters">
+      <label>顯示 <select id="filter">
+        <option value="all">全部</option>
+        <option value="rated">計分局</option>
+        <option value="online">連線對戰</option>
+        <option value="online-ai">對電腦（計分）</option>
+        <option value="practice">本機練習</option>
+      </select></label>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>時間</th><th>類型</th><th>對手</th><th>執</th><th>結果</th><th class="num">手數</th><th class="num">準確度</th><th class="num">積分</th><th></th></tr></thead>
+      <tbody id="games"></tbody>
+    </table></div>
+    <div id="mineMsg" class="muted" style="margin-top:8px"></div>
+  </div>
+  <div class="card" id="board" hidden>
+    <div class="scroll"><table>
+      <thead><tr><th class="num">名次</th><th>玩家</th><th class="num">積分</th><th class="num">計分局</th><th class="num">勝場</th><th class="num">勝率</th></tr></thead>
+      <tbody id="ranks"></tbody>
+    </table></div>
+    <div class="muted" style="margin-top:8px;font-size:.85rem">
+      積分 = 基本分 × 準確度。對電腦（不能悔棋）贏 20／12／4、輸 10／6／2（強／標準／快速）；
+      兩人對戰贏 20、輸 10；開放悔棋的對局減半；少於 10 手結束的對局不計分。
+    </div>
+  </div>
+</div>
+<script src="config.js"></script>
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const API_BASE = (() => {
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') return null;
+    if (!location.hostname.endsWith('github.io')) return '';
+    const cfg = String(window.SYMGO_API || '').trim();
+    if (!cfg) return null;
+    try { return new URL(cfg.endsWith('/') ? cfg : cfg + '/').href; } catch { return null; }
+  })();
+  let auth = null;
+  try { auth = JSON.parse(localStorage.getItem('symgo-auth') || 'null'); } catch { /* 略過 */ }
+
+  async function api(path) {
+    const r = await fetch(API_BASE + path, { headers: auth ? { Authorization: `Bearer ${auth.token}` } : {} });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw Object.assign(new Error(j.error || `連線失敗（${r.status}）`), { status: r.status });
+    return j;
+  }
+  const td = (text, cls) => { const d = document.createElement('td'); d.textContent = text; if (cls) d.className = cls; return d; };
+  const fmtTime = (iso) => { const d = new Date(iso); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+  const LEVEL = { 0: '快速', 8: '標準', 24: '強' };
+  const KIND = { online: '連線對戰', 'online-ai': '對電腦', pvp: '本機雙人', 'ai-white': '本機練習', 'ai-black': '本機練習', 'ai-both': '電腦對電腦' };
+
+  let games = [];
+  function renderGames() {
+    const f = $('filter').value;
+    const tb = $('games');
+    tb.innerHTML = '';
+    const list = games.filter((g) => f === 'all' || (f === 'rated' ? g.rated && g.rated.points && Object.keys(g.rated.points).length
+      : f === 'practice' ? !g.mode.startsWith('online') : g.mode === f));
+    for (const g of list) {
+      const tr = document.createElement('tr');
+      tr.appendChild(td(fmtTime(g.updatedAt)));
+      let kind = KIND[g.mode] || g.mode || '本機';
+      if (g.mode === 'online-ai') kind += `・${LEVEL[g.level] || ''}`;
+      if (g.undo) kind += '・可悔棋';
+      tr.appendChild(td(kind));
+      const mine = g.color && g.color !== '雙方' ? g.color : null;
+      const opp = mine ? (g.players && g.players[mine === '黑' ? '白' : '黑']) || '—' : '—';
+      tr.appendChild(td(opp));
+      tr.appendChild(td(g.color || '—'));
+      let res = '未完', cls = 'muted';
+      if (g.finished) {
+        const why = { resign: '（認輸）', timeout: '（超時）' }[g.endReason] || '';
+        if (mine) { res = (g.winner === mine ? '勝' : '敗') + why; cls = g.winner === mine ? 'win' : 'loss'; }
+        else { res = `${g.winner}勝${why}`; cls = ''; }
+      }
+      tr.appendChild(td(res, cls));
+      tr.appendChild(td(String(g.moves), 'num'));
+      const acc = mine && g.rated && g.rated.accuracy ? g.rated.accuracy[mine] : null;
+      tr.appendChild(td(acc == null ? '—' : `${acc}%`, 'num'));
+      const pts = mine && g.rated && g.rated.points ? g.rated.points[mine] : null;
+      tr.appendChild(td(pts == null ? (g.rated && g.rated.unrated ? '不計分' : '—') : `+${pts}`, 'num'));
+      const cell = document.createElement('td');
+      const a = document.createElement('a');
+      a.href = `index.html?game=${encodeURIComponent(g.id)}`;
+      a.textContent = '回放';
+      cell.appendChild(a);
+      tr.appendChild(cell);
+      tb.appendChild(tr);
+    }
+    $('mineMsg').textContent = list.length ? '' : '沒有符合的對局。';
+  }
+
+  async function loadMine() {
+    if (API_BASE === null) { $('mineMsg').textContent = '這個網址沒有連到伺服器，無法查詢對局。'; return; }
+    if (!auth) {
+      $('mineMsg').innerHTML = '';
+      $('mineMsg').append('請先在');
+      const a = document.createElement('a'); a.href = 'index.html'; a.textContent = '棋盤頁面';
+      $('mineMsg').append(a, '登入，才能查看自己的對局。');
+      return;
+    }
+    try {
+      const r = await api('api/me/games');
+      games = r.games;
+      const u = r.user;
+      $('who').textContent = `${u.name} 的對局`;
+      const st = $('myStats');
+      st.innerHTML = '';
+      for (const [k, v] of [['積分', u.points], ['計分局', u.games], ['勝場', u.wins],
+        ['勝率', u.games ? `${Math.round((100 * u.wins) / u.games)}%` : '—'], ['所有對局', games.length]]) {
+        const d = document.createElement('div');
+        const b = document.createElement('b'); b.textContent = v;
+        d.append(b, k);
+        st.appendChild(d);
+      }
+      renderGames();
+    } catch (e) {
+      if (e.status === 401) { localStorage.removeItem('symgo-auth'); auth = null; return loadMine(); }
+      $('mineMsg').textContent = e.message;
+    }
+  }
+
+  async function loadBoard() {
+    const tb = $('ranks');
+    tb.innerHTML = '';
+    if (API_BASE === null) return;
+    let list;
+    try { list = await api('api/leaderboard'); } catch (e) { tb.innerHTML = ''; tb.appendChild(td(e.message)); return; }
+    list.forEach((u, i) => {
+      const tr = document.createElement('tr');
+      if (auth && auth.user && u.id === auth.user.id) tr.className = 'me';
+      tr.append(td(String(i + 1), 'num'), td(u.name), td(String(u.points), 'num'), td(String(u.games), 'num'),
+        td(String(u.wins), 'num'), td(u.games ? `${Math.round((100 * u.wins) / u.games)}%` : '—', 'num'));
+      tb.appendChild(tr);
+    });
+    if (!list.length) { const tr = document.createElement('tr'); tr.appendChild(td('還沒有人上榜。')); tb.appendChild(tr); }
+  }
+
+  function show(tab) {
+    $('tabMine').className = tab === 'mine' ? 'on' : '';
+    $('tabBoard').className = tab === 'board' ? 'on' : '';
+    $('mine').hidden = tab !== 'mine';
+    $('board').hidden = tab !== 'board';
+    if (tab === 'board') loadBoard();
+    try { history.replaceState(null, '', tab === 'board' ? '#leaderboard' : '#'); } catch { /* 略過 */ }
+  }
+  $('tabMine').addEventListener('click', () => show('mine'));
+  $('tabBoard').addEventListener('click', () => show('board'));
+  $('filter').addEventListener('change', renderGames);
+  loadMine();
+  show(location.hash === '#leaderboard' ? 'board' : 'mine');
+})();
+</script>
+</body>
+</html>

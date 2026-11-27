@@ -32,6 +32,17 @@
   .review td { padding: 1px 4px; text-align: center; }
   .review td:first-child { text-align: left; }
   .badge { display: inline-block; min-width: 1.6em; padding: 0 4px; margin-left: 6px; border-radius: 4px; color: #fff; font-size: .75rem; text-align: center; }
+  .authbar { margin: 0 0 10px; padding: 6px 8px; border-radius: 8px; background: #fff; border: 1px solid var(--border); font-size: .9rem; }
+  .authbar input { font: inherit; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--border); width: 7.5em; }
+  .authbar button { padding: 3px 10px; }
+  .authbar a { color: var(--accent); }
+  .opts { display: grid; grid-template-columns: auto 1fr; gap: 4px 8px; align-items: center; font-size: .88rem; margin: 6px 0; }
+  .opts select { font-size: .88rem; }
+  .opts input[type=number] { font: inherit; width: 4em; padding: 2px 4px; border-radius: 6px; border: 1px solid var(--border); }
+  .clocks { display: flex; gap: 8px; margin: 6px 0; }
+  .clocks div { flex: 1; text-align: center; padding: 4px; border-radius: 6px; background: #f4f4f4; font-family: ui-monospace, monospace; font-size: 1.05rem; }
+  .clocks div.run { background: #d6efe2; font-weight: 700; }
+  .clocks div.low { color: #c0392b; }
   .online { margin: 10px 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; font-size: .92rem; }
   .online summary { font-weight: 600; }
   .online input[type=text] { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border); width: 9em; }
@@ -100,6 +111,18 @@
     </div>
   </div>
   <div class="panel">
+    <div class="authbar" id="authBox" hidden>
+      <div id="authOut">
+        <input type="text" id="authName" placeholder="帳號" maxlength="20" autocomplete="username">
+        <input type="password" id="authPw" placeholder="密碼" autocomplete="current-password">
+        <button id="btnLogin">登入</button> <button id="btnRegister">註冊</button>
+        <div style="font-size:.8rem;color:var(--muted);margin-top:3px">登入後在「連線對戰／計分局」下棋可以累積積分。</div>
+      </div>
+      <div id="authIn" hidden>
+        👤 <b id="authUser"></b>・積分 <b id="authPoints"></b>・<a id="historyLink" href="history.html">我的對局／排行榜</a>
+        <button id="btnLogout" style="float:right">登出</button>
+      </div>
+    </div>
     <div class="turn" id="turn"></div>
     <div class="stats" id="stats"></div>
     <div class="msg" id="msg"></div>
@@ -113,14 +136,33 @@
       <button id="btnHintAI">提示</button>
     </div>
     <details class="online" id="onlineBox" open hidden>
-      <summary>連線對戰／觀戰</summary>
+      <summary>連線對戰／計分局／觀戰</summary>
       <div id="lobby">
-        <div class="row"><span>暱稱</span><input type="text" id="nick" maxlength="20" placeholder="匿名"></div>
-        <div class="row">
+        <div class="row" id="nickRow"><span>暱稱</span><input type="text" id="nick" maxlength="20" placeholder="匿名（訪客不計分）"></div>
+        <div class="opts">
+          <span>對手</span>
+          <select id="newOpp">
+            <option value="human">真人（房間代碼邀請朋友）</option>
+            <option value="ai-24">電腦・強</option>
+            <option value="ai-8">電腦・標準</option>
+            <option value="ai-0">電腦・快速</option>
+          </select>
           <span>執</span>
           <select id="newColor"><option value="random">隨機</option><option value="black">黑（先手）</option><option value="white">白</option></select>
-          <button id="btnCreate">建立房間</button>
+          <span>悔棋</span>
+          <select id="newUndo"><option value="0">不開放</option><option value="1">開放（積分減半）</option></select>
+          <span>×</span>
+          <select id="newShowX"><option value="0">不能標示不能下的格子</option><option value="1">可以標示</option></select>
+          <span>對稱軸</span>
+          <select id="newAxes"><option value="0">不能顯示</option><option value="1">可以顯示</option></select>
+          <span>勝率</span>
+          <select id="newEval"><option value="spectators">只有觀戰者能看</option><option value="all">所有人都能看</option><option value="none">連觀戰者都不能看</option></select>
+          <span>限時</span>
+          <span><label style="display:inline;margin:0"><input type="checkbox" id="newClock"> 每人</label>
+            <input type="number" id="newTotal" value="10" min="0.5" max="120" step="0.5"> 分鐘，每步 +<input type="number" id="newInc" value="5" min="0" max="600"> 秒</span>
         </div>
+        <div class="row"><button id="btnCreate" class="primary">建立房間</button>
+          <span id="scoreHint" style="font-size:.8rem;color:var(--muted)"></span></div>
         <div class="row">
           <input type="text" id="joinCode" maxlength="5" placeholder="房間代碼" style="width:6.5em;text-transform:uppercase">
           <button id="btnJoin">加入對戰</button>
@@ -136,7 +178,12 @@
         <div class="row">房間 <span class="roomcode" id="roomCode"></span>
           <button id="btnCopyLink" style="padding:2px 8px;font-size:.85rem">複製邀請連結</button></div>
         <div id="roomSeats"></div>
+        <div class="clocks" id="roomClock" hidden><div id="clock1"></div><div id="clock2"></div></div>
+        <div id="roomRules" style="font-size:.82rem;color:var(--muted)"></div>
         <div id="roomInfo" style="color:var(--muted);font-size:.85rem"></div>
+        <div id="roomScore" style="font-size:.9rem;margin-top:4px"></div>
+        <div id="undoAsk" class="msg" hidden style="margin-top:6px">對手請求悔棋。
+          <button id="btnUndoYes">同意</button> <button id="btnUndoNo">拒絕</button></div>
         <div class="btns">
           <button id="btnResign">認輸</button>
           <button id="btnRematch">再來一局（交換顏色）</button>
@@ -144,6 +191,7 @@
         </div>
       </div>
     </details>
+    <div style="font-size:.85rem;font-weight:600;margin-top:8px">本機練習（不計分）</div>
     <div class="row">
       <span>對手</span>
       <select id="optMode">
@@ -161,7 +209,7 @@
         <option value="24">強（再看對手 24 種應手）</option>
       </select>
     </div>
-    <label><input type="checkbox" id="optAxes" checked> 顯示對稱軸</label>
+    <label><input type="checkbox" id="optAxes"> 顯示對稱軸</label>
     <label><input type="checkbox" id="optHint" checked> 標示不能下的格子</label>
     <label><input type="checkbox" id="optLiveEval"> 對局中即時顯示勝率</label>
     <div class="btns">
@@ -227,6 +275,10 @@
 
   let state, history, pending, legal, winner, thinking = false, aiTimer = null;
   let online = null; // 連線對戰：{ code, token, color（0 = 觀戰）, es, room, gameNo, connected }
+  let replayOnly = false; // 正在回放歷史對局（不上傳、不存到本機）
+  let auth = null; // 登入狀態：{ token, user }
+  try { auth = JSON.parse(localStorage.getItem('symgo-auth') || 'null'); } catch { /* 略過 */ }
+  const authHeader = () => (auth && auth.token ? { Authorization: `Bearer ${auth.token}` } : {});
   let view = null; // null = 目前局面；k = 瀏覽第 k 手下完後的局面（0 = 開局）
   const positions = () => history.concat([state]);
 
@@ -303,7 +355,7 @@
   }
   function maybeLiveEval() {
     if (!aiReady || !$('optLiveEval').checked || evalCache.has(state)) return;
-    if (online && online.color && !winner) return; // 對戰中的棋手不能看勝率
+    if (!canSeeEval()) return; // 房間規則不允許看勝率
     setTimeout(() => { evalState(state); render(); }, 30);
   }
   const viewing = () => view !== null && view < state.moves.length;
@@ -329,8 +381,20 @@
     if (o.pull) d += `，拉 ${coordName(o.pull.from.r, o.pull.from.c)}→${coordName(o.pull.to.r, o.pull.to.c)}`;
     return d;
   }
+  // 房間規則：對稱軸／× 是否允許顯示；勝率誰能看
+  const roomOpt = () => (online && online.room ? online.room.options : null);
+  const allowAxes = () => !online || !!(roomOpt() && roomOpt().axes);
+  const allowX = () => !online || !!(roomOpt() && roomOpt().showX);
+  function canSeeEval() {
+    if (!online || winner) return true; // 對局結束後大家都能分析
+    const o = roomOpt();
+    if (!o) return false;
+    if (o.eval === 'all') return true;
+    if (o.eval === 'none') return false;
+    return !online.color; // 只有觀戰者
+  }
   const opt = () => ({
-    axes: $('optAxes').checked, hint: $('optHint').checked, pierce: true,
+    axes: $('optAxes').checked && allowAxes(), hint: $('optHint').checked && allowX(), pierce: true,
   });
 
   // ---------- 對局紀錄上傳 ----------
@@ -379,7 +443,7 @@
   async function postGame(payload) {
     try {
       const r = await fetch(API_URL, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), keepalive: true,
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeader() }, body: JSON.stringify(payload), keepalive: true,
       });
       if (r.ok) return 'ok';
       if (r.status === 404 || r.status === 405) return 'disable';
@@ -410,7 +474,7 @@
 
   let gameId = randId(), saveTimer = null, saving = false, saveAgain = false;
   function scheduleSave() {
-    if (!SAVE_ENABLED || !state.path.length || online) return; // 連線對局由伺服器存檔
+    if (!SAVE_ENABLED || !state.path.length || online || replayOnly) return; // 連線對局由伺服器存檔；回放不存
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveGame, 300);
   }
@@ -452,6 +516,7 @@
   const initialState = () => ({ board: G.newBoard(), turn: BLACK, last: null, moves: [], path: [] });
   function newGame() {
     gameId = randId();
+    replayOnly = false;
     state = initialState();
     history = [];
     pending = null;
@@ -573,6 +638,7 @@
   }
 
   function commitMove(r, c, o, note, by) {
+    if (replayOnly) { replayOnly = false; gameId = randId(); } // 在回放的局面接著下 = 新的練習局
     const ply = state.path.length;
     history.push(state);
     state = nextState(state, r, c, o, by);
@@ -698,7 +764,7 @@
     }
 
     // 電腦建議的下一手（回放或對局結束時）
-    const se = aiReady && !pending && (viewing() || winner) && !(online && online.color && !winner) ? evalCache.get(shown) : null;
+    const se = aiReady && !pending && (viewing() || winner) && canSeeEval() ? evalCache.get(shown) : null;
     if (se && se.best) {
       const { r, c, pull } = se.best;
       if (pull) {
@@ -808,7 +874,7 @@
   }
 
   function renderEval(shown) {
-    const hide = online && online.color && !winner; // 對戰中的棋手不能看勝率
+    const hide = !canSeeEval(); // 房間規則不允許看勝率
     const e = aiReady && !hide ? evalCache.get(shown) : null;
     const bar = $('evalbar');
     bar.style.opacity = e ? 1 : 0.35;
@@ -853,7 +919,7 @@
     const ps = positions();
     const n = ps.length - 1, k = viewing() ? view : n;
     if (!aiReady || (!viewing() && !winner && !$('optLiveEval').checked) || !evalCache.get(shown) ||
-        (online && online.color && !winner)) {
+        !canSeeEval()) {
       box.hidden = true;
       return;
     }
@@ -909,9 +975,21 @@
     $('btnNoPull').disabled = !pending || !noPull.ok;
     $('btnNoPull').title = pending && !noPull.ok ? noPull.reason : '';
     $('btnCancel').disabled = !pending;
-    const inGame = online && online.color && !winner; // 連線對戰中的棋手：不能悔棋、提示、看勝率
+    const inGame = !canSeeEval();
     $('btnHintAI').disabled = !aiReady || !!winner || thinking || aiTurn() || viewing() || !!online;
-    $('btnUndo').disabled = (history.length === 0 && !pending) || viewing() || !!online;
+    if (online) {
+      const st = online.room, me = online.color;
+      const mine = st && st.moves.some((_, i) => (i % 2 === 0 ? 1 : 2) === me);
+      $('btnUndo').disabled = !st || !me || !st.options.undo || !!st.result || !!winner || !mine || !!st.undoReq || viewing();
+      $('btnUndo').title = st && !st.options.undo ? '這個房間不開放悔棋' : '';
+    } else {
+      $('btnUndo').disabled = (history.length === 0 && !pending) || viewing();
+      $('btnUndo').title = '';
+    }
+    $('optAxes').disabled = !allowAxes();
+    $('optHint').disabled = !allowX();
+    $('optAxes').parentElement.title = allowAxes() ? '' : '這個房間不允許顯示對稱軸';
+    $('optHint').parentElement.title = allowX() ? '' : '這個房間不允許標示不能下的格子';
     $('btnBranch').hidden = !!online;
     $('btnNew').disabled = !!online;
     $('optMode').disabled = !!online || !aiReady;
@@ -966,6 +1044,7 @@
   $('btnBranch').addEventListener('click', () => {
     if (!viewing()) return;
     cancelAI();
+    if (replayOnly) { replayOnly = false; gameId = randId(); } // 從回放的局面接著下 = 新的練習局
     const k = view;
     state = positions()[k];
     history = history.slice(0, k);
@@ -984,7 +1063,15 @@
     setMsg(`請${NAME[state.turn]}方點選空格下子。`);
     render();
   });
-  $('btnUndo').addEventListener('click', () => {
+  $('btnUndo').addEventListener('click', async () => {
+    if (online) {
+      if (pending) { pending = null; render(); }
+      try {
+        const r = await api(`api/rooms/${online.code}/undo`, { token: online.token });
+        if (r.pending) setMsg('已送出悔棋請求，等待對手回應…');
+      } catch (e) { setMsg(e.message, 'err'); }
+      return;
+    }
     cancelAI();
     if (pending) { pending = null; }
     else if (history.length) {
@@ -1038,8 +1125,8 @@
   const lsSet = (k, v) => { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* 略過 */ } };
 
   async function api(path, body) {
-    const r = await fetch(API_BASE + path, body === undefined ? undefined : {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    const r = await fetch(API_BASE + path, body === undefined ? { headers: authHeader() } : {
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeader() }, body: JSON.stringify(body),
     });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || `連線失敗（${r.status}）`);
@@ -1107,12 +1194,19 @@
       const changed = syncMoves(st.moves);
       if (!changed && (first || !winner)) startTurn();
     }
-    if (st.result && st.result.reason === 'resign' && !winner) {
+    if (st.result && (st.result.reason === 'resign' || st.result.reason === 'timeout') && !winner) {
       winner = st.result.winner;
-      setMsg(`${NAME[G.other(winner)]}方（${seatName(st, G.other(winner))}）認輸，${NAME[winner]}方獲勝！${youWon()}`, 'win');
+      const why = st.result.reason === 'resign' ? '認輸' : '時間用完';
+      setMsg(`${NAME[G.other(winner)]}方（${seatName(st, G.other(winner))}）${why}，${NAME[winner]}方獲勝！${youWon()}`, 'win');
       if (aiReady) analyzeGame();
       render();
     }
+    if (st.scores && !online.scoresSeen) {
+      online.scoresSeen = true;
+      refreshMe(); // 更新顯示的積分
+    }
+    if (!st.scores) online.scoresSeen = false;
+    online.clockAt = performance.now();
     renderOnline();
   }
 
@@ -1185,7 +1279,17 @@
 
   async function createRoom() {
     try {
-      const j = await api('api/rooms', { name: nick(), color: $('newColor').value });
+      const opp = $('newOpp').value;
+      const options = {
+        undo: $('newUndo').value === '1', showX: $('newShowX').value === '1', axes: $('newAxes').value === '1',
+        eval: $('newEval').value,
+        clock: $('newClock').checked ? { total: Math.round(+$('newTotal').value * 60), inc: Math.round(+$('newInc').value) } : null,
+      };
+      lsSet('symgo-room-options', JSON.stringify({ opp, color: $('newColor').value, ...options }));
+      const j = await api('api/rooms', {
+        name: nick(), color: $('newColor').value, opponent: opp.startsWith('ai') ? 'ai' : 'human',
+        level: opp.startsWith('ai') ? +opp.slice(3) : undefined, options,
+      });
       enterRoom(j.code, j.token, j.color);
     } catch (e) { setMsg(`無法建立房間：${e.message}`, 'err'); }
   }
@@ -1212,8 +1316,32 @@
       nm.textContent = info ? info.name : '（等待加入）';
       d.appendChild(nm);
       if (online.color === s) d.appendChild(document.createTextNode('（你）'));
+      if (info && !info.ai && !info.registered) d.appendChild(document.createTextNode('（訪客）'));
       if (info && !info.online) d.appendChild(document.createTextNode(' 離線'));
       seats.appendChild(d);
+    }
+    $('roomRules').textContent = st ? rulesText(st) : '';
+    $('roomClock').hidden = !(st && st.clock);
+    renderClock();
+    const ask = st && st.undoReq && online.color && st.undoReq.from !== online.color && !st.result;
+    $('undoAsk').hidden = !ask;
+    const sc = $('roomScore');
+    sc.textContent = '';
+    if (st && st.result) {
+      if (!st.scores) sc.textContent = '正在計算準確度與積分…';
+      else {
+        const parts = [];
+        for (const s of [BLACK, WHITE]) {
+          const x = st.scores[s];
+          if (!x || !st.seats[s] || st.seats[s].ai) continue;
+          let t = `${NAME[s]} ${st.seats[s].name}：準確度 ${x.accuracy == null ? '—' : x.accuracy + '%'}`;
+          if (x.points != null) t += `，積分 +${x.points}`;
+          else if (!st.seats[s].registered) t += '（訪客不計分）';
+          parts.push(t);
+        }
+        if (st.scoresNote) parts.push(st.scoresNote);
+        sc.textContent = parts.join('；');
+      }
     }
     const parts = [];
     if (!online.color) parts.push('你正在觀戰');
@@ -1242,8 +1370,12 @@
       row.className = 'room';
       const label = document.createElement('span');
       const status = r.result ? '已結束' : r.waiting ? '等待對手' : `對戰中・${r.moves} 手`;
+      const tags = [];
+      if (r.options && r.options.clock) tags.push(`⏱${fmtMin(r.options.clock.total)}+${r.options.clock.inc}s`);
+      if (r.options && r.options.undo) tags.push('可悔棋');
       label.textContent = `${r.code}　${r.black || '？'} vs ${r.white || '？'}　${status}` +
-        (r.spectators ? `・${r.spectators} 人觀戰` : '');
+        (tags.length ? `・${tags.join('・')}` : '') + (r.spectators ? `・${r.spectators} 人觀戰` : '');
+      label.title = rulesText(r);
       row.appendChild(label);
       if (r.waiting) {
         const bj = document.createElement('button');
@@ -1257,6 +1389,102 @@
       row.appendChild(bw);
       box.appendChild(row);
     }
+  }
+
+  const fmtMin = (sec) => (sec % 60 ? `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}` : `${sec / 60}分`);
+  function rulesText(r) {
+    const o = r.options || {};
+    const t = [];
+    if (r.kind === 'ai') t.push(`對電腦（${{ 0: '快速', 8: '標準', 24: '強' }[r.level]}）`);
+    t.push(o.undo ? '開放悔棋（積分減半）' : '不能悔棋');
+    t.push(o.showX ? '可標示 ×' : '不能標示 ×');
+    t.push(o.axes ? '可顯示對稱軸' : '不能顯示對稱軸');
+    t.push({ all: '所有人可看勝率', spectators: '只有觀戰者可看勝率', none: '不能看勝率' }[o.eval] || '');
+    t.push(o.clock ? `限時每人 ${fmtMin(o.clock.total)}，每步 +${o.clock.inc} 秒` : '不限時');
+    return t.join('・');
+  }
+  function fmtClock(ms) {
+    const s = Math.max(0, Math.ceil(ms / 1000));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }
+  function renderClock() {
+    const st = online && online.room;
+    if (!st || !st.clock) return;
+    const el = performance.now() - (online.clockAt || performance.now());
+    for (const s of [BLACK, WHITE]) {
+      const run = st.clock.running === s;
+      const ms = st.clock.remain[s] - (run ? el : 0);
+      const d = $(`clock${s}`);
+      d.textContent = `${NAME[s]} ${fmtClock(ms)}`;
+      d.className = (run ? 'run' : '') + (ms < 10000 ? ' low' : '');
+    }
+  }
+  setInterval(() => { if (online) renderClock(); }, 250);
+
+  // ---------- 帳號 ----------
+  function setAuth(a) {
+    auth = a;
+    lsSet('symgo-auth', a ? JSON.stringify(a) : null);
+    renderAuth();
+  }
+  function renderAuth() {
+    if (API_BASE === null) return;
+    $('authBox').hidden = false;
+    $('authOut').hidden = !!auth;
+    $('authIn').hidden = !auth;
+    $('nickRow').hidden = !!auth;
+    if (auth) {
+      $('authUser').textContent = auth.user.name;
+      $('authPoints').textContent = auth.user.points;
+    }
+    $('scoreHint').textContent = auth ? '' : '訪客也能下，但登入才會計分';
+  }
+  async function refreshMe() {
+    if (!auth) return;
+    try {
+      const r = await api('api/auth/me');
+      auth.user = r.user;
+      setAuth(auth);
+    } catch (e) {
+      if (/尚未登入/.test(e.message)) setAuth(null); // 登入已過期
+    }
+  }
+  async function doAuth(kind) {
+    const name = $('authName').value.trim(), password = $('authPw').value;
+    try {
+      const r = await api(`api/auth/${kind}`, { name, password });
+      $('authPw').value = '';
+      setAuth({ token: r.token, user: r.user });
+      setMsg(kind === 'register' ? `註冊成功，歡迎 ${r.user.name}！` : `歡迎回來，${r.user.name}！`);
+    } catch (e) { setMsg(e.message, 'err'); }
+  }
+
+  if (API_BASE !== null) {
+    $('btnLogin').addEventListener('click', () => doAuth('login'));
+    $('btnRegister').addEventListener('click', () => doAuth('register'));
+    $('authPw').addEventListener('keydown', (e) => { if (e.key === 'Enter') doAuth('login'); });
+    $('btnLogout').addEventListener('click', async () => {
+      try { await api('api/auth/logout', {}); } catch { /* 略過 */ }
+      setAuth(null);
+    });
+    $('btnUndoYes').addEventListener('click', () => online && api(`api/rooms/${online.code}/undo-reply`, { token: online.token, accept: true }).catch((e) => setMsg(e.message, 'err')));
+    $('btnUndoNo').addEventListener('click', () => online && api(`api/rooms/${online.code}/undo-reply`, { token: online.token, accept: false }).catch((e) => setMsg(e.message, 'err')));
+    // 記住上次建立房間的設定
+    try {
+      const o = JSON.parse(lsGet('symgo-room-options') || 'null');
+      if (o) {
+        if (o.opp) $('newOpp').value = o.opp;
+        if (o.color) $('newColor').value = o.color;
+        $('newUndo').value = o.undo ? '1' : '0';
+        $('newShowX').value = o.showX ? '1' : '0';
+        $('newAxes').value = o.axes ? '1' : '0';
+        if (o.eval) $('newEval').value = o.eval;
+        $('newClock').checked = !!o.clock;
+        if (o.clock) { $('newTotal').value = o.clock.total / 60; $('newInc').value = o.clock.inc; }
+      }
+    } catch { /* 略過 */ }
+    renderAuth();
+    refreshMe();
   }
 
   if (API_BASE !== null) {
@@ -1289,8 +1517,9 @@
 
   // ---------- 單機對局：重新整理後自動恢復 ----------
   const LOCALKEY = 'symgo-current';
+  let booted = false; // 開頁時的初始化期間不要覆寫本機保存的對局
   function persistLocal() {
-    if (online) return;
+    if (online || replayOnly || !booted) return;
     lsSet(LOCALKEY, JSON.stringify({ t: Date.now(), gameId, mode: $('optMode').value, level: $('optLevel').value, path: state.path }));
   }
   // 依棋步重建棋局；遇到不合法的一手就停下，回傳成功套用的手數
@@ -1350,18 +1579,40 @@
     $('importBox').open = false;
   });
 
+  // ---------- 回放歷史對局（?game=<id>） ----------
+  async function openReplay(gid) {
+    let g;
+    try { g = await api(`api/games/${encodeURIComponent(gid)}`); } catch (e) {
+      setMsg(`無法載入對局：${e.message}`, 'err');
+      return;
+    }
+    cancelAI();
+    $('optMode').value = 'pvp';
+    loadPath(g.moves);
+    replayOnly = true;
+    view = 0;
+    const pl = g.players ? `${g.players['黑'] || '？'}（黑） vs ${g.players['白'] || '？'}（白）` : '';
+    const res = g.finished ? `${g.winner}勝` : '未完';
+    setMsg(`回放：${pl} ${res}，共 ${g.moves.length} 手。用 ⏮ ◀ ▶ 瀏覽；在任一局面下棋就會從那裡開始新的練習局。`);
+    render();
+    if (aiReady) analyzeGame();
+  }
+
   newGame();
   if (API_BASE !== null) {
     // 打開邀請連結或重新整理時，自動回到房間
     const code = new URLSearchParams(location.search).get('room');
+    const gid = new URLSearchParams(location.search).get('game');
     let saved = null;
     try { saved = JSON.parse(lsGet(ROOMKEY) || 'null'); } catch { /* 略過 */ }
-    if (code) joinRoom(code, true);
+    if (gid) openReplay(gid);
+    else if (code) joinRoom(code, true);
     else if (saved && saved.code) joinRoom(saved.code, true);
     else { refreshRooms(); restoreLocal(savedLocal); }
   } else {
     restoreLocal(savedLocal);
   }
+  booted = true;
 })();
 </script>
 </body>

@@ -15,6 +15,7 @@
 //   DATA_DIR/games/<id>.json   每局最新狀態（含棋步、勝負、時間、模式…）
 //   DATA_DIR/games/<id>.txt    同一局的棋譜文字，可直接給 `symgo analyze` 讀
 //   DATA_DIR/log/<日期>.jsonl  每次上傳都追加一行（含悔棋前的棋步），只增不改
+//   DATA_DIR/users.json 等     帳號與積分（見 accounts.js）
 //
 // 多人共用的主機：所有資料檔都只有啟動伺服器的使用者能讀寫（資料夾 700、檔案 600）。
 'use strict';
@@ -56,6 +57,7 @@ const ADMIN_TOKEN = (() => {
 const STATIC = {
   '/': 'index.html', '/index.html': 'index.html',
   '/logic.js': 'logic.js', '/ai.js': 'ai.js', '/model.js': 'model.js', '/config.js': 'config.js',
+  '/history.html': 'history.html',
 };
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
 const fileCache = new Map(); // 檔名 -> { mtimeMs, size, raw, gz, etag }
@@ -130,9 +132,17 @@ function rateLimited(ip) {
   if (!h || now - h.start > 60000) { h = { start: now, n: 0 }; hits.set(ip, h); }
   return ++h.n > 600;
 }
+// 登入／註冊另外限流：每個 IP 每分鐘最多 20 次
+const authHits = new Map();
+function authLimited(ip) {
+  const now = Date.now();
+  let h = authHits.get(ip);
+  if (!h || now - h.start > 60000) { h = { start: now, n: 0 }; authHits.set(ip, h); }
+  return ++h.n > 20;
+}
 setInterval(() => {
   const now = Date.now();
-  for (const [ip, h] of hits) if (now - h.start > 60000) hits.delete(ip);
+  for (const m of [hits, authHits]) for (const [ip, h] of m) if (now - h.start > 60000) m.delete(ip);
 }, 60000).unref();
 
 const coord = (r, c) => String.fromCharCode(65 + c) + (r + 1);
@@ -215,24 +225,32 @@ async function postGame(req, res) {
   let prev = null;
   try { prev = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* 新的一局 */ }
   if (prev && prev.player && prev.player !== player) return send(res, 409, { error: 'id 已被使用' });
+  if (prev && prev.room) return send(res, 409, { error: 'id 已被使用' });
+  const u = accounts.userFromReq(req); // 有登入的話，這局會出現在他的歷史對局（練習局，不計分）
+  const owner = (prev && prev.owner) || (u ? { id: u.id, name: u.name } : null);
   const rec = storeGame({
-    id, player, nickname: str(body.nickname, 40), mode: str(body.mode, 20),
+    id, player, nickname: str(body.nickname, 40), mode: str(body.mode, 20), owner,
     level: Number.isInteger(body.level) ? body.level : null, model: str(body.model, 64), moves,
   }, rep, prev);
+  if (owner) accounts.indexGame(owner.id, id);
   send(res, 200, { ok: true, finished: rec.finished, winner: rec.winner });
 }
 
-// 寫入一局（rep 為 replay(moves) 的結果）。info.resign = 認輸方（1 黑 2 白）時記為認輸。
+// 寫入一局（rep 為 replay(moves) 的結果）。
+// info.result = { winner: 1|2, reason: 'nomoves'|'resign'|'timeout' }（連線對局由伺服器判定的結果）
+const REASON = { resign: '認輸', timeout: '超時' };
 function storeGame(info, rep, prev) {
   const { id, moves } = info;
   if (prev === undefined) {
     try { prev = JSON.parse(fs.readFileSync(path.join(GAMES_DIR, `${id}.json`), 'utf8')); } catch { prev = null; }
   }
-  let text = rep.text, finished = rep.finished, winner = rep.winner;
-  if (!finished && info.resign) {
+  let text = rep.text, finished = rep.finished, winner = rep.winner, endReason = finished ? 'nomoves' : null;
+  const r = info.result;
+  if (!finished && r && REASON[r.reason]) {
     finished = true;
-    winner = NAME[G.other(info.resign)];
-    text += `# 結果：${winner}勝（${NAME[info.resign]}方認輸）\n`;
+    winner = NAME[r.winner];
+    endReason = r.reason;
+    text += `# 結果：${winner}勝（${NAME[G.other(r.winner)]}方${REASON[r.reason]}）\n`;
   }
   const now = new Date().toISOString();
   const rec = {
@@ -250,7 +268,12 @@ function storeGame(info, rep, prev) {
     maxMoves: Math.max(moves.length, (prev && prev.maxMoves) || 0), // 曾經下到的最多手數（悔棋前）
     finished,
     winner,
-    resigned: info.resign ? NAME[info.resign] : undefined,
+    endReason, // nomoves | resign | timeout
+    users: info.users || (prev && prev.users) || undefined, // 連線對局：{ 黑: {id, name} | null, 白: … }
+    owner: info.owner || (prev && prev.owner) || undefined, // 練習局：上傳者的帳號
+    options: info.options || (prev && prev.options) || undefined, // 房間規則
+    room: info.room || (prev && prev.room) || undefined,
+    rated: prev && prev.rated, // 計分結果（由 patchGame 寫入）
     moves,
     record: text,
   };
@@ -258,8 +281,61 @@ function storeGame(info, rep, prev) {
   writeAtomic(path.join(GAMES_DIR, `${id}.txt`), text);
   fs.appendFileSync(path.join(LOG_DIR, `${now.slice(0, 10)}.jsonl`),
     JSON.stringify({ t: now, id, player: rec.player, players: rec.players, mode: rec.mode, level: rec.level,
-      model: rec.model, sides: rec.sides, n: moves.length, finished, winner, resigned: rec.resigned, moves }) + '\n');
+      model: rec.model, sides: rec.sides, n: moves.length, finished, winner, endReason, moves }) + '\n');
   return rec;
+}
+
+function readGame(id) {
+  try { return JSON.parse(fs.readFileSync(path.join(GAMES_DIR, `${id}.json`), 'utf8')); } catch { return null; }
+}
+function patchGame(id, patch) {
+  const g = readGame(id);
+  if (g) writeAtomic(path.join(GAMES_DIR, `${id}.json`), JSON.stringify({ ...g, ...patch }, null, 1));
+}
+// 給玩家看的對局資料（不含裝置代號）
+function publicGame(g) {
+  const { player, uploads, ...rest } = g;
+  return rest;
+}
+function gameSummary(g, userId) {
+  let color = null;
+  if (g.users) for (const c of ['黑', '白']) if (g.users[c] && g.users[c].id === userId) color = color ? '雙方' : c;
+  return {
+    id: g.id, mode: g.mode, level: g.level, players: g.players, color, createdAt: g.createdAt, updatedAt: g.updatedAt,
+    moves: g.moves.length, finished: g.finished, winner: g.winner, endReason: g.endReason, sides: g.sides,
+    undo: g.options ? g.options.undo : null, rated: g.rated || null,
+  };
+}
+
+// ---------------- 帳號 ----------------
+async function authRoute(req, res, action) {
+  if (action === 'me') {
+    const u = accounts.userFromReq(req);
+    return u ? send(res, 200, { user: accounts.publicUser(u) }) : send(res, 401, { error: '尚未登入' });
+  }
+  if (req.method !== 'POST') return send(res, 405, { error: '不支援的方法' });
+  if (action === 'logout') { accounts.logout(req); return send(res, 200, { ok: true }); }
+  if (authLimited(clientIp(req))) return send(res, 429, { error: '嘗試太多次，請一分鐘後再試' });
+  let b;
+  try { b = JSON.parse(await readBody(req, 4096)) || {}; } catch { return send(res, 400, { error: 'JSON 格式錯誤' }); }
+  try {
+    const r = action === 'register' ? accounts.register(b.name, b.password) : accounts.login(b.name, b.password);
+    send(res, 200, r);
+  } catch (e) {
+    send(res, e.code || 500, { error: e.code ? e.message : '伺服器錯誤' });
+  }
+}
+
+function myGames(req, res) {
+  const u = accounts.userFromReq(req);
+  if (!u) return send(res, 401, { error: '尚未登入' });
+  const out = [];
+  for (const id of accounts.gameIds(u.id)) {
+    const g = readGame(id);
+    if (g) out.push(gameSummary(g, u.id));
+  }
+  out.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+  send(res, 200, { user: accounts.publicUser(u), games: out.slice(0, 500) });
 }
 
 function isAdmin(req, url) {
@@ -286,8 +362,10 @@ function adminList(res) {
   send(res, 200, out);
 }
 
-// ---------------- 連線對戰 ----------------
-const rooms = require('./rooms.js')({ G, send, readBody, replay, storeGame, NAME });
+// ---------------- 帳號、電腦棋手、連線對戰 ----------------
+const accounts = require('./accounts.js')({ DATA, writeAtomic });
+const engine = require('./engine.js');
+const rooms = require('./rooms.js')({ G, send, readBody, replay, storeGame, patchGame, NAME, accounts, engine });
 
 // ---------------- 路由 ----------------
 const server = http.createServer(async (req, res) => {
@@ -300,7 +378,7 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       if (req.method === 'OPTIONS') {
-        res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Content-Type',
+        res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Content-Type, Authorization',
           'Access-Control-Max-Age': '86400' });
         return res.end();
       }
@@ -312,6 +390,15 @@ const server = http.createServer(async (req, res) => {
       return await rooms.handle(req, res, p, url);
     }
     if (p === '/api/health') return send(res, 200, { ok: true });
+    const am = p.match(/^\/api\/auth\/(register|login|logout|me)$/);
+    if (am) return await authRoute(req, res, am[1]);
+    if (p === '/api/leaderboard') return send(res, 200, accounts.leaderboard(100));
+    if (p === '/api/me/games') return myGames(req, res);
+    const gm = p.match(/^\/api\/games\/([A-Za-z0-9_-]{8,64})$/);
+    if (gm && req.method === 'GET') {
+      const g = readGame(gm[1]);
+      return g ? send(res, 200, publicGame(g)) : send(res, 404, { error: '找不到這局' });
+    }
     if (p.startsWith('/api/admin/')) {
       if (!isAdmin(req, url)) return send(res, 403, { error: '需要管理密碼' });
       if (p === '/api/admin/games') return adminList(res);
