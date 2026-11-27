@@ -453,3 +453,4 @@ module.exports = function createRooms({ G, send, readBody, replay, storeGame, pa
 
   return { handle };
 };
+module.exports.SCORE = SCORE;

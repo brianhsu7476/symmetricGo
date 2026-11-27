@@ -362,6 +362,75 @@ function adminList(res) {
   send(res, 200, out);
 }
 
+// ---------------- 管理：把對局歸屬到帳號 ----------------
+// GET /api/admin/find?name=Brian       依對局中的名字找對局
+function adminFind(res, name) {
+  const q = name.trim().toLowerCase();
+  if (!q) return send(res, 400, { error: '請提供 name' });
+  const out = [];
+  for (const f of fs.readdirSync(GAMES_DIR)) {
+    if (!f.endsWith('.json')) continue;
+    const g = readGame(f.slice(0, -5));
+    if (!g || !g.players) continue;
+    if (!Object.values(g.players).some((n) => n && n.toLowerCase().includes(q))) continue;
+    out.push({ id: g.id, mode: g.mode, players: g.players, users: g.users || null, updatedAt: g.updatedAt,
+      moves: g.moves.length, finished: g.finished, winner: g.winner, endReason: g.endReason, rated: g.rated || null });
+  }
+  out.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+  send(res, 200, out);
+}
+
+// POST /api/admin/link {game, user, player | color, score}
+//   把對局中名字為 player（或顏色為 color：黑／白）的一方歸屬到帳號 user；
+//   score: true 時依計分規則補算積分（該方之前沒有得分才會補）。
+async function adminLink(req, res) {
+  let b;
+  try { b = JSON.parse(await readBody(req, 4096)) || {}; } catch { return send(res, 400, { error: 'JSON 格式錯誤' }); }
+  const g = ID_RE.test(b.game || '') ? readGame(b.game) : null;
+  if (!g) return send(res, 404, { error: '找不到這局' });
+  const u = accounts.findByName(b.user);
+  if (!u) return send(res, 404, { error: `找不到帳號 ${b.user}` });
+  let color = b.color === '黑' || b.color === '白' ? b.color : null;
+  if (!color && b.player && g.players) {
+    const hits = ['黑', '白'].filter((c) => g.players[c] === b.player);
+    if (hits.length !== 1) return send(res, 400, { error: `對局中${hits.length ? '兩方' : '沒有一方'}叫 ${b.player}，請改用 color 指定` });
+    color = hits[0];
+  }
+  if (!color) return send(res, 400, { error: '請提供 player（名字）或 color（黑／白）' });
+  const other = color === '黑' ? '白' : '黑';
+  const users = { ...(g.users || {}) };
+  if (users[other] && users[other].id === u.id) return send(res, 400, { error: '另一方已經是這個帳號' });
+  users[color] = { id: u.id, name: u.name };
+  patchGame(g.id, { users });
+  accounts.indexGame(u.id, g.id);
+
+  let scored = null;
+  const already = g.rated && g.rated.points && g.rated.points[color] != null;
+  if (b.score === true && !already) {
+    const SCORE = require('./rooms.js').SCORE;
+    const seat = color === '黑' ? 1 : 2;
+    if (!g.finished) scored = { error: '這局沒有下完，不計分' };
+    else if (g.mode !== 'online' && g.mode !== 'online-ai') scored = { error: '只有連線對戰／對電腦計分局可以計分' };
+    else if (g.moves.length < SCORE.minMoves) scored = { error: `少於 ${SCORE.minMoves} 手，不計分` };
+    else {
+      const acc = (await engine.analyze(g.moves, 16)).accuracy;
+      const a = acc[seat] == null ? 0 : acc[seat];
+      const won = g.winner === color;
+      const base = g.mode === 'online-ai' ? SCORE.ai[g.level] : SCORE.human;
+      const undo = !!(g.options && g.options.undo);
+      const pts = Math.round(base[won ? 0 : 1] * (undo ? SCORE.undoFactor : 1) * (a / 100) * 10) / 10;
+      accounts.addPoints(u.id, pts, won, { gameId: g.id, kind: g.mode === 'online-ai' ? 'ai' : 'human', level: g.level, undo, accuracy: a, linked: true });
+      const cur = readGame(g.id);
+      const rated = { ...(cur.rated || {}), accuracy: { ...((cur.rated || {}).accuracy || {}) }, points: { ...((cur.rated || {}).points || {}) } };
+      rated.accuracy[color] = Math.round(a * 10) / 10;
+      rated.points[color] = pts;
+      patchGame(g.id, { rated });
+      scored = { accuracy: Math.round(a * 10) / 10, points: pts, won };
+    }
+  } else if (b.score === true) scored = { error: '這一方之前已經得過分，不重複計分' };
+  send(res, 200, { ok: true, game: g.id, color, user: u.name, scored, userNow: accounts.publicUser(u) });
+}
+
 // ---------------- 帳號、電腦棋手、連線對戰 ----------------
 const accounts = require('./accounts.js')({ DATA, writeAtomic });
 const engine = require('./engine.js');
@@ -402,6 +471,8 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/api/admin/')) {
       if (!isAdmin(req, url)) return send(res, 403, { error: '需要管理密碼' });
       if (p === '/api/admin/games') return adminList(res);
+      if (p === '/api/admin/find') return adminFind(res, url.searchParams.get('name') || '');
+      if (p === '/api/admin/link' && req.method === 'POST') return await adminLink(req, res);
       const m = p.match(/^\/api\/admin\/games\/([A-Za-z0-9_-]{8,64})\.(txt|json)$/);
       if (m) {
         try {

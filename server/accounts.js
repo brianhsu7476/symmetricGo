@@ -118,5 +118,7 @@ module.exports = function createAccounts({ DATA, writeAtomic }) {
     fs.appendFileSync(path.join(INDEX_DIR, `${userId}.jsonl`), gameId + '\n');
   }
 
-  return { register, login, logout, userFromReq, publicUser, addPoints, leaderboard, indexGame, gameIds };
+  const findByName = (name) => (typeof name === 'string' && byName.get(name.trim().toLowerCase())) || null;
+
+  return { register, login, logout, userFromReq, publicUser, addPoints, leaderboard, indexGame, gameIds, findByName };
 };
