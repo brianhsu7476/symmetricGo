@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>對稱棋</title>
+<style>
+  :root {
+    --bg: #f4efe6; --panel: #fffaf2; --text: #2b2620; --muted: #7a6f62;
+    --board: #dcb67a; --line: #8a6a3c; --accent: #2f7d5b; --danger: #c0392b;
+    --black: #1d1d1d; --white: #fafafa; --border: #d8cbb6;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: system-ui, "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+  }
+  .wrap { max-width: 1060px; margin: 0 auto; padding: 16px; display: flex; gap: 20px; flex-wrap: wrap; }
+  h1 { margin: 0 0 4px; font-size: 1.5rem; }
+  .boardBox { flex: 1 1 560px; max-width: 640px; }
+  svg { width: 100%; height: auto; display: block; touch-action: manipulation; user-select: none; }
+  .panel {
+    flex: 1 1 300px; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px; align-self: flex-start;
+  }
+  .turn { display: flex; align-items: center; gap: 10px; font-size: 1.15rem; font-weight: 600; margin-bottom: 8px; }
+  .stone { width: 22px; height: 22px; border-radius: 50%; display: inline-block; border: 1px solid #555; }
+  .stone.b { background: radial-gradient(circle at 35% 35%, #666, #111); }
+  .stone.w { background: radial-gradient(circle at 35% 35%, #fff, #ccc); }
+  .stats { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 10px 0; font-size: .95rem; }
+  .msg { min-height: 3em; padding: 8px 10px; border-radius: 8px; background: #f0e7d8; font-size: .95rem; line-height: 1.45; }
+  .msg.err { background: #f8dcd8; color: #7a1f14; }
+  .msg.win { background: #d6efe2; color: #14512f; font-weight: 600; }
+  .btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+  button {
+    font: inherit; padding: 7px 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: #fff; cursor: pointer;
+  }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  label { display: flex; align-items: center; gap: 6px; font-size: .92rem; margin: 4px 0; cursor: pointer; }
+  details { margin-top: 12px; font-size: .9rem; line-height: 1.55; }
+  summary { cursor: pointer; font-weight: 600; }
+  ol { padding-left: 1.3em; margin: 6px 0; }
+  .legend { font-size: .85rem; color: var(--muted); margin-top: 8px; line-height: 1.6; }
+  .hist { max-height: 160px; overflow: auto; font-family: ui-monospace, monospace; font-size: .82rem; background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; margin-top: 8px; }
+  .cell { cursor: pointer; }
+  .row { display: flex; align-items: center; gap: 8px; font-size: .92rem; margin: 6px 0; }
+  .row span { min-width: 2.5em; }
+  select { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border); background: #fff; }
+  .dest { cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="boardBox">
+    <h1>對稱棋</h1>
+    <svg id="board" viewBox="0 0 640 640" aria-label="棋盤"></svg>
+  </div>
+  <div class="panel">
+    <div class="turn" id="turn"></div>
+    <div class="stats" id="stats"></div>
+    <div class="msg" id="msg"></div>
+    <div class="btns">
+      <button class="primary" id="btnNoPull" disabled>不拉，結束回合</button>
+      <button id="btnCancel" disabled>取消這手</button>
+    </div>
+    <div class="btns">
+      <button id="btnUndo">悔棋</button>
+      <button id="btnNew">新遊戲</button>
+      <button id="btnHintAI">提示</button>
+    </div>
+    <div class="row">
+      <span>對手</span>
+      <select id="optMode">
+        <option value="pvp">雙人對戰</option>
+        <option value="ai-white" selected>電腦執白（你先下）</option>
+        <option value="ai-black">電腦執黑（電腦先下）</option>
+        <option value="ai-both">電腦對電腦</option>
+      </select>
+    </div>
+    <div class="row">
+      <span>強度</span>
+      <select id="optLevel">
+        <option value="0">快速（只看一層）</option>
+        <option value="8" selected>標準（再看對手 8 種應手）</option>
+        <option value="24">強（再看對手 24 種應手）</option>
+      </select>
+    </div>
+    <label><input type="checkbox" id="optAxes" checked> 顯示對稱軸</label>
+    <label><input type="checkbox" id="optHint" checked> 標示不能下的格子</label>
+    <div class="legend">
+      綠點：拉動後合法的落點（數字為步數）；紅點：會違反規則 4；黃點「?」：多顆棋子可拉到同一格，需先點選棋子。<br>
+      橘色圈：可被拉的棋子，點它可只顯示它的落點。×：該格無任何合法下法。
+    </div>
+    <div class="hist" id="hist"></div>
+    <details>
+      <summary>規則</summary>
+      <ol>
+        <li>棋盤 15×15。</li>
+        <li>黑先白後輪流下。</li>
+        <li>每輪選一個空格下子。下完後，若同行、同列或同斜線（皇后視野，可穿透其他棋子）上有其他棋子，可選一顆（也可不選）：敵方棋子拉近一步；己方棋子拉近至多兩步。拉近一步＝移到兩子之間線段上離被拉棋子最近的空格。</li>
+        <li>回合結束時，行動方的棋子（以距離 ≤ √2 判定相連）必須：(a) 連通塊數 ≤ 9；(b) 每個連通塊都線對稱。</li>
+        <li>無法維持第 4 條的玩家輸。（本程式只允許合法的下法；輪到某方卻沒有任何合法下法時，該方輸。）</li>
+      </ol>
+    </details>
+  </div>
+</div>
+
+<script src="logic.js"></script>
+<script src="model.js"></script>
+<script src="ai.js"></script>
+<script>
+(() => {
+  'use strict';
+  const G = window.SymGo;
+  const { N, EMPTY, BLACK, WHITE, idx } = G;
+  const S = 640 / N;        // 每格大小
+  const NAME = { [BLACK]: '黑', [WHITE]: '白' };
+
+  const svg = document.getElementById('board');
+  const $ = (id) => document.getElementById(id);
+  const NS = 'http://www.w3.org/2000/svg';
+
+  let state, history, pending, legal, winner, thinking = false, aiTimer = null;
+  const AI = window.SymGoAI;
+  const aiReady = !!(AI && window.SYMGO_MODEL);
+  function aiSide(p) {
+    if (!aiReady) return false;
+    const m = $('optMode').value;
+    return m === 'ai-both' || (m === 'ai-white' && p === WHITE) || (m === 'ai-black' && p === BLACK);
+  }
+  const aiTurn = () => !winner && aiSide(state.turn);
+  function moveDesc(p, o) {
+    let d = `${NAME[p]} ${coordName(o.r, o.c)}`;
+    if (o.pull) d += `，拉 ${coordName(o.pull.from.r, o.pull.from.c)}→${coordName(o.pull.to.r, o.pull.to.c)}`;
+    return d;
+  }
+  const opt = () => ({
+    axes: $('optAxes').checked, hint: $('optHint').checked, pierce: true,
+  });
+
+  function newGame() {
+    state = { board: G.newBoard(), turn: BLACK, last: null, moves: [] };
+    history = [];
+    pending = null;
+    winner = null;
+    cancelAI();
+    startTurn();
+  }
+
+  function cancelAI() {
+    if (aiTimer) clearTimeout(aiTimer);
+    aiTimer = null;
+    thinking = false;
+  }
+
+  function scheduleAI() {
+    if (!aiTurn() || aiTimer) return;
+    thinking = true;
+    setMsg(`電腦（${NAME[state.turn]}）思考中…`);
+    render();
+    // 讓畫面先更新再計算
+    aiTimer = setTimeout(() => {
+      aiTimer = null;
+      const p = state.turn;
+      const res = AI.chooseMove(state.board, p, { k2: +$('optLevel').value });
+      thinking = false;
+      if (!res.move) { startTurn(); return; }
+      const o = AI.toOption(res.move);
+      if (!G.checkPlayer(G.applyMove(state.board, o.r, o.c, p, o), p).ok) {
+        setMsg('電腦產生了不合法的著法（程式錯誤），請回報。', 'err');
+        return;
+      }
+      const note = res.win ? '（一步殺）' : `（電腦估計自己勝率 ${(res.value * 100).toFixed(0)}%）`;
+      commitMove(o.r, o.c, o, note);
+    }, $('optMode').value === 'ai-both' ? 400 : 60);
+  }
+
+  function startTurn() {
+    legal = G.legalCells(state.board, state.turn, opt().pierce);
+    if (!legal.some((x) => x)) {
+      winner = G.other(state.turn);
+      setMsg(`${NAME[state.turn]}方無法維持規則 4（沒有任何合法下法），${NAME[winner]}方獲勝！`, 'win');
+    } else if (aiTurn()) {
+      scheduleAI();
+      return;
+    } else if (!startTurn.keepMsg) {
+      setMsg(`請${NAME[state.turn]}方點選空格下子。`);
+    }
+    startTurn.keepMsg = false;
+    render();
+  }
+
+  function setMsg(text, cls = '') {
+    const m = $('msg');
+    m.textContent = text;
+    m.className = 'msg ' + cls;
+  }
+
+  function coordName(r, c) {
+    return String.fromCharCode(65 + c) + (r + 1);
+  }
+
+  function clickCell(r, c) {
+    if (winner || thinking || aiTurn()) return;
+    const b = state.board;
+    if (pending) {
+      // 點到剛下的子或其他空格：取消／改下
+      if (r === pending.r && c === pending.c) return;
+      if (b[idx(r, c)] !== EMPTY) return;
+      pending = null;
+    }
+    if (b[idx(r, c)] !== EMPTY) return;
+    const player = state.turn;
+    const opts = G.moveOptions(b, r, c, player, opt().pierce).map((o) => {
+      const res = G.checkPlayer(G.applyMove(b, r, c, player, o), player);
+      return { ...o, ok: res.ok, reason: res.reason };
+    });
+    pending = { r, c, opts, src: null };
+    const anyOk = opts.some((o) => o.ok);
+    const pulls = opts.filter((o) => o.pull);
+    if (!anyOk) setMsg(`在 ${coordName(r, c)} 下子後無論怎麼拉都違反規則 4，請改下別處。`, 'err');
+    else if (pulls.length === 0) setMsg(`${coordName(r, c)}：視野內沒有可拉的棋子，按「不拉，結束回合」確認。`);
+    else setMsg(`${coordName(r, c)}：點選綠點拉動棋子，或按「不拉，結束回合」。`);
+    render();
+  }
+
+  function commit(o) {
+    if (!o.ok) { setMsg(`不合法：${o.reason}。`, 'err'); return; }
+    commitMove(pending.r, pending.c, o);
+  }
+
+  function commitMove(r, c, o, note) {
+    history.push(state);
+    const board = G.applyMove(state.board, r, c, state.turn, o);
+    const desc = moveDesc(state.turn, { r, c, pull: o.pull });
+    if (note) {
+      setMsg(`${desc}${note}`);
+      startTurn.keepMsg = true;
+    }
+    state = {
+      board, turn: G.other(state.turn),
+      last: { r, c, pull: o.pull },
+      moves: state.moves.concat(desc),
+    };
+    pending = null;
+    startTurn();
+  }
+
+  function el(tag, attrs, parent) {
+    const e = document.createElementNS(NS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    (parent || svg).appendChild(e);
+    return e;
+  }
+
+  function drawStone(r, c, color, extra = {}) {
+    const cx = (c + 0.5) * S, cy = (r + 0.5) * S;
+    el('circle', {
+      cx, cy, r: S * 0.42,
+      fill: color === BLACK ? 'url(#gb)' : 'url(#gw)',
+      stroke: color === BLACK ? '#000' : '#888', 'stroke-width': 1,
+      'pointer-events': 'none', ...extra,
+    });
+  }
+
+  function axisLine(ax) {
+    const { minr, maxr, minc, maxc } = ax.bbox;
+    const P = (r, c) => [(c + 0.5) * S, (r + 0.5) * S];
+    let a, b;
+    if (ax.type === 'v') { a = P(minr - 0.5, ax.value); b = P(maxr + 0.5, ax.value); }
+    else if (ax.type === 'h') { a = P(ax.value, minc - 0.5); b = P(ax.value, maxc + 0.5); }
+    else if (ax.type === 'd') {
+      const k = ax.value;
+      const c0 = Math.max(minc, minr - k) - 0.5, c1 = Math.min(maxc, maxr - k) + 0.5;
+      a = P(c0 + k, c0); b = P(c1 + k, c1);
+    } else {
+      const s = ax.value;
+      const c0 = Math.max(minc, s - maxr) - 0.5, c1 = Math.min(maxc, s - minr) + 0.5;
+      a = P(s - c0, c0); b = P(s - c1, c1);
+    }
+    return { x1: a[0], y1: a[1], x2: b[0], y2: b[1] };
+  }
+
+  function render() {
+    const o = opt();
+    svg.innerHTML = '';
+    const defs = el('defs', {});
+    const gb = el('radialGradient', { id: 'gb', cx: '35%', cy: '35%', r: '65%' }, defs);
+    el('stop', { offset: '0%', 'stop-color': '#666' }, gb);
+    el('stop', { offset: '100%', 'stop-color': '#111' }, gb);
+    const gw = el('radialGradient', { id: 'gw', cx: '35%', cy: '35%', r: '65%' }, defs);
+    el('stop', { offset: '0%', 'stop-color': '#fff' }, gw);
+    el('stop', { offset: '100%', 'stop-color': '#cfcfcf' }, gw);
+
+    el('rect', { x: 0, y: 0, width: 640, height: 640, fill: '#dcb67a', rx: 6 });
+    // 格子
+    for (let r = 0; r < N; r++)
+      for (let c = 0; c < N; c++) {
+        const rect = el('rect', {
+          x: c * S, y: r * S, width: S, height: S, class: 'cell',
+          fill: 'transparent', stroke: '#8a6a3c', 'stroke-width': 0.8,
+        });
+        rect.addEventListener('click', () => clickCell(r, c));
+      }
+
+    const b = pending ? G.applyMove(state.board, pending.r, pending.c, state.turn, null) : state.board;
+
+    // 皇后視野
+    if (pending) {
+      for (const [dr, dc] of [[0, 1], [1, 0], [0, -1], [-1, 0], [1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+        let rr = pending.r + dr, cc = pending.c + dc;
+        while (rr >= 0 && rr < N && cc >= 0 && cc < N) {
+          el('rect', {
+            x: cc * S + 1, y: rr * S + 1, width: S - 2, height: S - 2,
+            fill: 'rgba(255,255,255,.18)', 'pointer-events': 'none',
+          });
+          if (!o.pierce && b[idx(rr, cc)] !== EMPTY) break;
+          rr += dr; cc += dc;
+        }
+      }
+    }
+
+    // 不能下的格子
+    if (o.hint && !pending && !winner) {
+      for (let r = 0; r < N; r++)
+        for (let c = 0; c < N; c++) {
+          if (b[idx(r, c)] === EMPTY && !legal[idx(r, c)]) {
+            const x = (c + 0.5) * S, y = (r + 0.5) * S, d = S * 0.14;
+            el('path', {
+              d: `M${x - d},${y - d}L${x + d},${y + d}M${x + d},${y - d}L${x - d},${y + d}`,
+              stroke: 'rgba(120,40,20,.45)', 'stroke-width': 2, 'pointer-events': 'none',
+            });
+          }
+        }
+    }
+
+    // 棋子
+    for (let r = 0; r < N; r++)
+      for (let c = 0; c < N; c++) {
+        const v = b[idx(r, c)];
+        if (v !== EMPTY) drawStone(r, c, v);
+      }
+
+    // 上一手標記
+    if (state.last && !pending) {
+      const { r, c, pull } = state.last;
+      if (pull) {
+        el('line', {
+          x1: (pull.from.c + 0.5) * S, y1: (pull.from.r + 0.5) * S,
+          x2: (pull.to.c + 0.5) * S, y2: (pull.to.r + 0.5) * S,
+          stroke: '#d35400', 'stroke-width': 2, 'stroke-dasharray': '4 3', 'pointer-events': 'none',
+        });
+        el('circle', { cx: (pull.from.c + 0.5) * S, cy: (pull.from.r + 0.5) * S, r: S * 0.12,
+          fill: 'none', stroke: '#d35400', 'stroke-width': 2, 'pointer-events': 'none' });
+      }
+      el('circle', { cx: (c + 0.5) * S, cy: (r + 0.5) * S, r: S * 0.12, fill: '#e74c3c', 'pointer-events': 'none' });
+    }
+
+    // 對稱軸
+    if (o.axes) {
+      for (const p of [BLACK, WHITE]) {
+        for (const comp of G.components(b, p)) {
+          if (comp.length < 2) continue;
+          const ax = G.symmetryAxis(comp);
+          if (ax) {
+            el('line', { ...axisLine(ax), stroke: p === BLACK ? '#1f5fbf' : '#bf1f8f',
+              'stroke-width': 2, 'stroke-dasharray': '6 4', opacity: 0.75, 'pointer-events': 'none' });
+          } else {
+            for (const q of comp)
+              el('circle', { cx: (q.c + 0.5) * S, cy: (q.r + 0.5) * S, r: S * 0.46, fill: 'none',
+                stroke: '#e74c3c', 'stroke-width': 2.5, 'pointer-events': 'none' });
+          }
+        }
+      }
+    }
+
+    // 待確認的這手
+    if (pending) {
+      const { r, c, opts } = pending;
+      el('circle', { cx: (c + 0.5) * S, cy: (r + 0.5) * S, r: S * 0.47, fill: 'none',
+        stroke: '#f1c40f', 'stroke-width': 3, 'pointer-events': 'none' });
+      const pulls = opts.filter((op) => op.pull);
+      const srcKey = (op) => idx(op.pull.from.r, op.pull.from.c);
+      // 可被拉的棋子：點擊可選取／取消選取，選取後只顯示這顆子的落點
+      const sources = new Map();
+      for (const op of pulls) sources.set(srcKey(op), op.pull.from);
+      for (const [k, from] of sources) {
+        const sel = pending.src === k;
+        const ring = el('circle', { cx: (from.c + 0.5) * S, cy: (from.r + 0.5) * S, r: S * 0.34,
+          fill: 'transparent', stroke: sel ? '#2980b9' : '#f39c12', 'stroke-width': sel ? 4 : 2.5,
+          style: 'cursor:pointer' });
+        ring.addEventListener('click', (e) => {
+          e.stopPropagation();
+          pending.src = sel ? null : k;
+          setMsg(sel ? '已取消選取。點選綠點，或先點選要拉的棋子。'
+            : `已選取 ${coordName(from.r, from.c)}，點選它的落點（再點一次棋子取消選取）。`);
+          render();
+        });
+      }
+      const shown = pulls.filter((op) => pending.src == null || srcKey(op) === pending.src);
+      // 依落點分組：不同棋子可能被拉到同一格
+      const groups = new Map();
+      for (const op of shown) {
+        const k = idx(op.pull.to.r, op.pull.to.c);
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(op);
+      }
+      for (const op of shown) {
+        const { from, to } = op.pull;
+        el('line', {
+          x1: (from.c + 0.5) * S, y1: (from.r + 0.5) * S, x2: (to.c + 0.5) * S, y2: (to.r + 0.5) * S,
+          stroke: op.ok ? '#27ae60' : '#c0392b', 'stroke-width': 1.5, opacity: .6, 'pointer-events': 'none',
+        });
+      }
+      for (const group of groups.values()) {
+        const { to } = group[0].pull;
+        const multi = group.length > 1;
+        const op = group[0];
+        const g = el('g', { class: 'dest' });
+        el('circle', { cx: (to.c + 0.5) * S, cy: (to.r + 0.5) * S, r: S * 0.3,
+          fill: multi ? '#d4a017' : op.ok ? '#27ae60' : '#c0392b', opacity: 0.9,
+          stroke: '#fff', 'stroke-width': 1.5 }, g);
+        const t = el('text', { x: (to.c + 0.5) * S, y: (to.r + 0.5) * S + 5, 'text-anchor': 'middle',
+          'font-size': 14, 'font-weight': 700, fill: '#fff', 'pointer-events': 'none' }, g);
+        t.textContent = multi ? '?' : op.pull.steps;
+        const names = group.map((o) => coordName(o.pull.from.r, o.pull.from.c)).join('、');
+        const multiMsg = () => setMsg(`有多顆棋子（${names}）可以拉到 ${coordName(to.r, to.c)}，請先點選要拉的棋子（橘色圈）。`);
+        g.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (multi) multiMsg(); else commit(op);
+        });
+        g.addEventListener('mouseenter', () => {
+          if (multi) multiMsg();
+          else if (!op.ok) setMsg(`這個拉法不合法：${op.reason}。`, 'err');
+          else setMsg(`把 ${coordName(op.pull.from.r, op.pull.from.c)} 拉 ${op.pull.steps} 步到 ${coordName(to.r, to.c)}（點擊確認）。`);
+        });
+      }
+    }
+
+    // 座標
+    for (let i = 0; i < N; i++) {
+      const tx = el('text', { x: (i + 0.5) * S, y: 9, 'text-anchor': 'middle', 'font-size': 8,
+        fill: '#6b5030', 'pointer-events': 'none' });
+      tx.textContent = String.fromCharCode(65 + i);
+      const ty = el('text', { x: 2, y: (i + 0.5) * S + 3, 'font-size': 8, fill: '#6b5030', 'pointer-events': 'none' });
+      ty.textContent = i + 1;
+    }
+
+    renderPanel(b);
+  }
+
+  function renderPanel(b) {
+    const t = state.turn;
+    $('turn').innerHTML = winner
+      ? `<span class="stone ${winner === BLACK ? 'b' : 'w'}"></span> ${NAME[winner]}方獲勝`
+      : `<span class="stone ${t === BLACK ? 'b' : 'w'}"></span> 輪到${NAME[t]}方`;
+    const rows = [];
+    for (const p of [BLACK, WHITE]) {
+      const chk = G.checkPlayer(b, p);
+      const n = b.filter((x) => x === p).length;
+      rows.push(`<span><span class="stone ${p === BLACK ? 'b' : 'w'}" style="width:14px;height:14px;vertical-align:-2px"></span> ${NAME[p]}</span>
+        <span>${n} 子・連通塊 ${chk.comps.length}/${G.MAX_COMPONENTS}${chk.ok ? '' : ` <b style="color:#c0392b">（${chk.reason}）</b>`}</span>`);
+    }
+    $('stats').innerHTML = rows.join('');
+    const noPull = pending && pending.opts.find((o) => !o.pull);
+    $('btnNoPull').disabled = !pending || !noPull.ok;
+    $('btnNoPull').title = pending && !noPull.ok ? noPull.reason : '';
+    $('btnCancel').disabled = !pending;
+    $('btnHintAI').disabled = !aiReady || !!winner || thinking || aiTurn();
+    $('btnUndo').disabled = history.length === 0 && !pending;
+    $('hist').innerHTML = state.moves.length
+      ? state.moves.map((m, i) => `${i + 1}. ${m}`).join('<br>')
+      : '<span style="color:#999">尚無棋步</span>';
+    $('hist').scrollTop = $('hist').scrollHeight;
+  }
+
+  $('btnNoPull').addEventListener('click', () => {
+    if (!pending) return;
+    commit(pending.opts.find((o) => !o.pull));
+  });
+  $('btnCancel').addEventListener('click', () => {
+    pending = null;
+    setMsg(`請${NAME[state.turn]}方點選空格下子。`);
+    render();
+  });
+  $('btnUndo').addEventListener('click', () => {
+    cancelAI();
+    if (pending) { pending = null; }
+    else if (history.length) {
+      state = history.pop();
+      winner = null;
+      // 對電腦時退回到輪到人的局面
+      while (history.length && aiSide(state.turn) && $('optMode').value !== 'ai-both') state = history.pop();
+    }
+    startTurn();
+  });
+  $('btnHintAI').addEventListener('click', () => {
+    if (winner || thinking || aiTurn()) return;
+    const p = state.turn;
+    const res = AI.chooseMove(state.board, p, { k2: +$('optLevel').value });
+    if (!res.move) return;
+    const o = AI.toOption(res.move);
+    pending = null;
+    clickCell(o.r, o.c);
+    if (o.pull) pending.src = idx(o.pull.from.r, o.pull.from.c);
+    setMsg(`提示：${moveDesc(p, o)}${res.win ? '（一步殺！）' : `（估計勝率 ${(res.value * 100).toFixed(0)}%）`}`);
+    render();
+  });
+  $('optMode').addEventListener('change', () => { cancelAI(); pending = null; startTurn(); });
+  if (!aiReady) {
+    $('optMode').value = 'pvp';
+    $('optMode').disabled = $('optLevel').disabled = $('btnHintAI').disabled = true;
+    $('optMode').title = '找不到 model.js / ai.js，只能雙人對戰';
+  }
+  $('btnNew').addEventListener('click', newGame);
+  $('optAxes').addEventListener('change', render);
+  $('optHint').addEventListener('change', render);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && pending) $('btnCancel').click();
+  });
+
+  newGame();
+})();
+</script>
+</body>
+</html>
