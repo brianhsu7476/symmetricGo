@@ -190,6 +190,12 @@
       本站會保存所有對局紀錄（棋步、對手設定與一個匿名玩家代號，不含姓名或 IP），用來研究與訓練電腦。
       <span id="saveStatus"></span>
     </div>
+    <details class="online" id="importBox">
+      <summary>載入棋譜</summary>
+      <div style="font-size:.85rem;color:var(--muted);margin:4px 0">貼上棋譜（網頁上的棋譜清單或伺服器的 .txt 格式皆可），會從開局重放到最後一手。</div>
+      <textarea id="importText" rows="5" style="width:100%;font:inherit;font-size:.85rem" placeholder="1. 黑 H8&#10;2. 白 C3，拉 H8→G7"></textarea>
+      <div class="btns"><button id="btnImport">載入</button></div>
+    </details>
     <details>
       <summary>規則</summary>
       <ol>
@@ -496,6 +502,7 @@
 
   function startTurn() {
     scheduleSave();
+    persistLocal();
     legal = G.legalCells(state.board, state.turn, opt().pierce);
     if (!legal.some((x) => x)) {
       winner = G.other(state.turn);
@@ -1280,6 +1287,69 @@
     setInterval(() => { if (!online && $('onlineBox').open) refreshRooms(); }, 10000);
   }
 
+  // ---------- 單機對局：重新整理後自動恢復 ----------
+  const LOCALKEY = 'symgo-current';
+  function persistLocal() {
+    if (online) return;
+    lsSet(LOCALKEY, JSON.stringify({ t: Date.now(), gameId, mode: $('optMode').value, level: $('optLevel').value, path: state.path }));
+  }
+  // 依棋步重建棋局；遇到不合法的一手就停下，回傳成功套用的手數
+  function loadPath(path) {
+    state = initialState(); history = []; winner = null; view = null; pending = null;
+    let n = 0;
+    for (const m of path) {
+      const o = G.legalOptionsAt(state.board, m.r, m.c, state.turn, true).find((x) => (!m.pull ? !x.pull : x.pull &&
+        x.pull.from.r === m.pull.from.r && x.pull.from.c === m.pull.from.c && x.pull.to.r === m.pull.to.r && x.pull.to.c === m.pull.to.c));
+      if (!o) break;
+      history.push(state);
+      state = nextState(state, m.r, m.c, o, m.by ? { by: m.by, ...(m.k2 != null ? { k2: m.k2 } : {}) } : { by: 'h' });
+      n++;
+    }
+    return n;
+  }
+  function restoreLocal(saved) {
+    if (!saved || !Array.isArray(saved.path) || !saved.path.length) return false;
+    if (Date.now() - saved.t > 14 * 86400e3) return false; // 太舊就不恢復
+    if (saved.mode && [...$('optMode').options].some((o) => o.value === saved.mode)) $('optMode').value = saved.mode;
+    if (saved.level && [...$('optLevel').options].some((o) => o.value === saved.level)) $('optLevel').value = saved.level;
+    if (/^[A-Za-z0-9_-]{8,64}$/.test(saved.gameId || '')) gameId = saved.gameId; // 繼續寫入同一筆紀錄
+    const n = loadPath(saved.path);
+    startTurn();
+    if (!winner) setMsg(`已恢復上次的對局（${n} 手）。` + (aiTurn() ? '' : `輪到${NAME[state.turn]}方。`));
+    return true;
+  }
+  let savedLocal = null;
+  try { savedLocal = JSON.parse(lsGet(LOCALKEY) || 'null'); } catch { /* 略過 */ }
+
+  // ---------- 載入棋譜 ----------
+  function parseRecord(text) {
+    const P = (s) => ({ r: +s.slice(1) - 1, c: s.charCodeAt(0) - 65 });
+    const path = [];
+    for (const line of String(text).split(/\r?\n/)) {
+      if (/^\s*#/.test(line)) continue;
+      const cs = [...line.matchAll(/(?<![A-Za-z])([A-O])(1[0-5]|[1-9])(?!\d)/g)].map((m) => m[0]);
+      if (cs.length !== 1 && cs.length !== 3) continue;
+      const m = { ...P(cs[0]), pull: cs.length === 3 ? { from: P(cs[1]), to: P(cs[2]) } : null };
+      if (/〔電腦|🤖/.test(line)) { m.by = 'ai'; const k = line.match(/k2=(\d+)/); if (k) m.k2 = +k[1]; }
+      else if (/照提示|💡/.test(line)) m.by = 'hint';
+      path.push(m);
+    }
+    return path;
+  }
+  $('btnImport').addEventListener('click', () => {
+    if (online) { setMsg('連線對戰中不能載入棋譜，請先離開房間。', 'err'); return; }
+    const path = parseRecord($('importText').value);
+    if (!path.length) { setMsg('找不到任何棋步。每行一手，例如「2. 白 C3，拉 H8→G7」。', 'err'); return; }
+    cancelAI();
+    $('optMode').value = 'pvp'; // 載入後先不讓電腦接手，需要的話再自己切換
+    gameId = randId();
+    const n = loadPath(path);
+    startTurn();
+    if (n < path.length) setMsg(`第 ${n + 1} 手不合法，只載入了前 ${n} 手。`, 'err');
+    else if (!winner) setMsg(`已載入 ${n} 手，輪到${NAME[state.turn]}方。`);
+    $('importBox').open = false;
+  });
+
   newGame();
   if (API_BASE !== null) {
     // 打開邀請連結或重新整理時，自動回到房間
@@ -1288,7 +1358,9 @@
     try { saved = JSON.parse(lsGet(ROOMKEY) || 'null'); } catch { /* 略過 */ }
     if (code) joinRoom(code, true);
     else if (saved && saved.code) joinRoom(saved.code, true);
-    else refreshRooms();
+    else { refreshRooms(); restoreLocal(savedLocal); }
+  } else {
+    restoreLocal(savedLocal);
   }
 })();
 </script>
