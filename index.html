@@ -763,9 +763,15 @@
       el('circle', { cx: (c + 0.5) * S, cy: (r + 0.5) * S, r: S * 0.12, fill: '#e74c3c', 'pointer-events': 'none' });
     }
 
-    // 電腦建議的下一手（回放或對局結束時）
-    const se = aiReady && !pending && (viewing() || winner) && canSeeEval() ? evalCache.get(shown) : null;
-    if (se && se.best) {
+    // 回放：第 k 手玩家的下法（上面的紅點／橘線）與第 k 手的最佳下法（綠色虛線）同時顯示
+    const kNow = viewing() ? view : state.moves.length;
+    const prevSt = kNow >= 1 ? positions()[kNow - 1] : null;
+    const se = aiReady && !pending && (viewing() || winner) && canSeeEval() && prevSt ? evalCache.get(prevSt) : null;
+    if (se && se.best && sameMove(se.best, shown.last)) {
+      // 玩家下的就是最佳下法：在這顆子外面加綠圈
+      el('circle', { cx: (se.best.c + 0.5) * S, cy: (se.best.r + 0.5) * S, r: S * 0.47, fill: 'none',
+        stroke: '#2f7d5b', 'stroke-width': 3, 'pointer-events': 'none' });
+    } else if (se && se.best) {
       const { r, c, pull } = se.best;
       if (pull) {
         el('line', {
@@ -775,7 +781,7 @@
         el('circle', { cx: (pull.to.c + 0.5) * S, cy: (pull.to.r + 0.5) * S, r: S * 0.16, fill: '#2f7d5b',
           opacity: .85, 'pointer-events': 'none' });
       }
-      el('circle', { cx: (c + 0.5) * S, cy: (r + 0.5) * S, r: S * 0.4, fill: shown.turn === BLACK ? 'rgba(0,0,0,.25)' : 'rgba(255,255,255,.55)',
+      el('circle', { cx: (c + 0.5) * S, cy: (r + 0.5) * S, r: S * 0.4, fill: prevSt.turn === BLACK ? 'rgba(0,0,0,.25)' : 'rgba(255,255,255,.55)',
         stroke: '#2f7d5b', 'stroke-width': 3, 'stroke-dasharray': '5 3', 'pointer-events': 'none' });
     }
 
@@ -930,10 +936,14 @@
     if (cl) {
       html += `<br>第 ${k} 手 ${state.moves[k - 1]}：<span class="badge" style="background:${cl.color}">${cl.sym} ${cl.name}</span>` +
         `<br>${NAME[cl.mover]}方勝率 ${Math.round(cl.vb * 100)}% → ${Math.round(cl.va * 100)}%`;
-      if (!['best', 'kill'].includes(cl.key) && cl.better) html += `；較佳：${moveDesc(cl.mover, cl.better)}`;
+      if (cl.better && sameMove(cl.better, ps[k].last))
+        html += `<br><span style="color:#2f7d5b">綠圈：這手就是電腦認為的最佳下法。</span>`;
+      else if (cl.better)
+        html += `<br><span style="color:#c0392b">● 紅點／橘線</span>：實際下的 ${state.moves[k - 1].replace(/^[黑白] /, '')}` +
+          `<br><span style="color:#2f7d5b">◌ 綠色虛線</span>：第 ${k} 手的最佳下法 ${moveDesc(cl.mover, cl.better)}` +
+          (evalCache.get(ps[k - 1]).win ? '（一步殺）' : '');
     }
     if (e.terminal) html += `<br>${NAME[shown.turn]}方無棋可下。`;
-    else if (e.best && (viewing() || winner)) html += `<br><span style="color:#2f7d5b">綠色虛線：電腦建議的下一手 ${moveDesc(shown.turn, e.best)}${e.win ? '（一步殺）' : ''}</span>`;
     // 全局統計
     if (fullyAnalyzed() && n > 0) {
       const stat = { [BLACK]: { acc: [], cnt: {} }, [WHITE]: { acc: [], cnt: {} } };
