@@ -32,6 +32,16 @@
   .review td { padding: 1px 4px; text-align: center; }
   .review td:first-child { text-align: left; }
   .badge { display: inline-block; min-width: 1.6em; padding: 0 4px; margin-left: 6px; border-radius: 4px; color: #fff; font-size: .75rem; text-align: center; }
+  .online { margin: 10px 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; font-size: .92rem; }
+  .online summary { font-weight: 600; }
+  .online input[type=text] { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border); width: 9em; }
+  .rooms { max-height: 180px; overflow: auto; margin-top: 6px; }
+  .rooms .room { display: flex; align-items: center; gap: 6px; padding: 3px 0; border-top: 1px solid #eee; }
+  .rooms .room span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rooms .room button { padding: 2px 8px; font-size: .85rem; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; vertical-align: 1px; }
+  .seat { margin: 3px 0; }
+  .roomcode { font-family: ui-monospace, monospace; font-size: 1.15rem; letter-spacing: .12em; }
   .progress { height: 4px; background: #eee; border-radius: 2px; overflow: hidden; margin-top: 6px; }
   .progress div { height: 100%; background: var(--accent); width: 0; }
   svg { width: 100%; height: auto; display: block; touch-action: manipulation; user-select: none; }
@@ -102,6 +112,38 @@
       <button id="btnNew">新遊戲</button>
       <button id="btnHintAI">提示</button>
     </div>
+    <details class="online" id="onlineBox" open hidden>
+      <summary>連線對戰／觀戰</summary>
+      <div id="lobby">
+        <div class="row"><span>暱稱</span><input type="text" id="nick" maxlength="20" placeholder="匿名"></div>
+        <div class="row">
+          <span>執</span>
+          <select id="newColor"><option value="random">隨機</option><option value="black">黑（先手）</option><option value="white">白</option></select>
+          <button id="btnCreate">建立房間</button>
+        </div>
+        <div class="row">
+          <input type="text" id="joinCode" maxlength="5" placeholder="房間代碼" style="width:6.5em;text-transform:uppercase">
+          <button id="btnJoin">加入對戰</button>
+          <button id="btnWatch">觀戰</button>
+        </div>
+        <div class="row" style="justify-content:space-between">
+          <b style="font-size:.88rem">目前的房間</b>
+          <button id="btnRefreshRooms" style="padding:2px 8px;font-size:.85rem">重新整理</button>
+        </div>
+        <div class="rooms" id="roomList"></div>
+      </div>
+      <div id="roomBox" hidden>
+        <div class="row">房間 <span class="roomcode" id="roomCode"></span>
+          <button id="btnCopyLink" style="padding:2px 8px;font-size:.85rem">複製邀請連結</button></div>
+        <div id="roomSeats"></div>
+        <div id="roomInfo" style="color:var(--muted);font-size:.85rem"></div>
+        <div class="btns">
+          <button id="btnResign">認輸</button>
+          <button id="btnRematch">再來一局（交換顏色）</button>
+          <button id="btnLeave">離開房間</button>
+        </div>
+      </div>
+    </details>
     <div class="row">
       <span>對手</span>
       <select id="optMode">
@@ -177,6 +219,7 @@
   const NS = 'http://www.w3.org/2000/svg';
 
   let state, history, pending, legal, winner, thinking = false, aiTimer = null;
+  let online = null; // 連線對戰：{ code, token, color（0 = 觀戰）, es, room, gameNo, connected }
   let view = null; // null = 目前局面；k = 瀏覽第 k 手下完後的局面（0 = 開局）
   const positions = () => history.concat([state]);
 
@@ -253,6 +296,7 @@
   }
   function maybeLiveEval() {
     if (!aiReady || !$('optLiveEval').checked || evalCache.has(state)) return;
+    if (online && online.color && !winner) return; // 對戰中的棋手不能看勝率
     setTimeout(() => { evalState(state); render(); }, 30);
   }
   const viewing = () => view !== null && view < state.moves.length;
@@ -260,14 +304,15 @@
     const n = state.moves.length;
     view = k === null || k >= n ? null : Math.max(0, k);
     pending = null;
-    if (viewing()) setMsg(`瀏覽第 ${view} 手（共 ${n} 手）。按「回到目前局面」繼續下棋，或「從這裡重下」。`);
+    if (viewing()) setMsg(`瀏覽第 ${view} 手（共 ${n} 手）。按「回到目前局面」繼續` + (online ? '。' : '下棋，或「從這裡重下」。'));
+    else if (online && !winner) setMsg(onlineTurnMsg());
     else if (!winner && !thinking) setMsg(`請${NAME[state.turn]}方點選空格下子。`);
     render();
   }
   const AI = window.SymGoAI;
   const aiReady = !!(AI && window.SYMGO_MODEL);
   function aiSide(p) {
-    if (!aiReady) return false;
+    if (!aiReady || online) return false;
     const m = $('optMode').value;
     return m === 'ai-both' || (m === 'ai-white' && p === WHITE) || (m === 'ai-black' && p === BLACK);
   }
@@ -284,13 +329,15 @@
   // ---------- 對局紀錄上傳 ----------
   // 由 server.js 提供網頁時上傳到同一個網站；在 GitHub Pages 上時上傳到 config.js 設定的伺服器。
   // 伺服器連不上時，紀錄暫存在瀏覽器（localStorage），之後自動補傳。
-  const API_URL = (() => {
+  // API_BASE：'' = 同一個網站（由 server.js 提供網頁），或 config.js 設定的伺服器網址；null = 沒有伺服器
+  const API_BASE = (() => {
     if (location.protocol !== 'http:' && location.protocol !== 'https:') return null;
-    if (!location.hostname.endsWith('github.io')) return 'api/games';
+    if (!location.hostname.endsWith('github.io')) return '';
     const cfg = String(window.SYMGO_API || '').trim();
     if (!cfg) return null;
-    try { return new URL('api/games', cfg.endsWith('/') ? cfg : cfg + '/').href; } catch { return null; }
+    try { return new URL(cfg.endsWith('/') ? cfg : cfg + '/').href; } catch { return null; }
   })();
+  const API_URL = API_BASE === null ? null : API_BASE + 'api/games';
   let SAVE_ENABLED = !!API_URL;
   const randId = () => (crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)),
     (x) => x.toString(16).padStart(2, '0')).join('')).replace(/[^A-Za-z0-9]/g, '');
@@ -356,7 +403,7 @@
 
   let gameId = randId(), saveTimer = null, saving = false, saveAgain = false;
   function scheduleSave() {
-    if (!SAVE_ENABLED || !state.path.length) return;
+    if (!SAVE_ENABLED || !state.path.length || online) return; // 連線對局由伺服器存檔
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveGame, 300);
   }
@@ -395,15 +442,26 @@
     setInterval(flushQueue, 60000);
   }
 
+  const initialState = () => ({ board: G.newBoard(), turn: BLACK, last: null, moves: [], path: [] });
   function newGame() {
     gameId = randId();
-    state = { board: G.newBoard(), turn: BLACK, last: null, moves: [], path: [] };
+    state = initialState();
     history = [];
     pending = null;
     winner = null;
     view = null;
     cancelAI();
     startTurn();
+  }
+
+  // 由目前局面下一手後的新局面（不改動任何全域狀態）
+  function nextState(st, r, c, o) {
+    return {
+      board: G.applyMove(st.board, r, c, st.turn, o), turn: G.other(st.turn),
+      last: { r, c, pull: o.pull },
+      moves: st.moves.concat(moveDesc(st.turn, { r, c, pull: o.pull })),
+      path: st.path.concat({ r, c, pull: o.pull ? { from: o.pull.from, to: o.pull.to } : null }),
+    };
   }
 
   function cancelAI() {
@@ -439,7 +497,7 @@
     legal = G.legalCells(state.board, state.turn, opt().pierce);
     if (!legal.some((x) => x)) {
       winner = G.other(state.turn);
-      setMsg(`${NAME[state.turn]}方無法維持規則 4（沒有任何合法下法），${NAME[winner]}方獲勝！` +
+      setMsg(`${NAME[state.turn]}方無法維持規則 4（沒有任何合法下法），${NAME[winner]}方獲勝！` + youWon() +
         (aiReady ? '正在分析這局…' : ''), 'win');
       if (aiReady) {
         const w = winner;
@@ -450,6 +508,8 @@
     } else if (aiTurn()) {
       scheduleAI();
       return;
+    } else if (online) {
+      setMsg(onlineTurnMsg());
     } else if (!startTurn.keepMsg) {
       setMsg(`請${NAME[state.turn]}方點選空格下子。`);
     }
@@ -471,6 +531,7 @@
   function clickCell(r, c) {
     if (viewing()) { setMsg('目前在瀏覽過去的局面，請先按「回到目前局面」或「從這裡重下」。', 'err'); return; }
     if (winner || thinking || aiTurn()) return;
+    if (online && !myOnlineTurn()) { setMsg(onlineTurnMsg(), 'err'); return; }
     const b = state.board;
     if (pending) {
       // 點到剛下的子或其他空格：取消／改下
@@ -499,20 +560,15 @@
   }
 
   function commitMove(r, c, o, note) {
+    const ply = state.path.length;
     history.push(state);
-    const board = G.applyMove(state.board, r, c, state.turn, o);
-    const desc = moveDesc(state.turn, { r, c, pull: o.pull });
+    state = nextState(state, r, c, o);
     if (note) {
-      setMsg(`${desc}${note}`);
+      setMsg(`${state.moves[ply]}${note}`);
       startTurn.keepMsg = true;
     }
-    state = {
-      board, turn: G.other(state.turn),
-      last: { r, c, pull: o.pull },
-      moves: state.moves.concat(desc),
-      path: state.path.concat({ r, c, pull: o.pull ? { from: o.pull.from, to: o.pull.to } : null }),
-    };
     pending = null;
+    if (online) sendOnlineMove(ply, state.path[ply]);
     startTurn();
   }
 
@@ -628,7 +684,7 @@
     }
 
     // 電腦建議的下一手（回放或對局結束時）
-    const se = aiReady && !pending && (viewing() || winner) ? evalCache.get(shown) : null;
+    const se = aiReady && !pending && (viewing() || winner) && !(online && online.color && !winner) ? evalCache.get(shown) : null;
     if (se && se.best) {
       const { r, c, pull } = se.best;
       if (pull) {
@@ -738,7 +794,8 @@
   }
 
   function renderEval(shown) {
-    const e = aiReady ? evalCache.get(shown) : null;
+    const hide = online && online.color && !winner; // 對戰中的棋手不能看勝率
+    const e = aiReady && !hide ? evalCache.get(shown) : null;
     const bar = $('evalbar');
     bar.style.opacity = e ? 1 : 0.35;
     const pb = e ? e.pBlack : 0.5;
@@ -752,7 +809,7 @@
     const known = ps.map((st) => evalCache.get(st));
     const gb = $('graphBox'), g = $('graph');
     const count = known.filter(Boolean).length;
-    gb.hidden = !aiReady || count < 2;
+    gb.hidden = !aiReady || count < 2 || hide;
     if (gb.hidden) { renderReview(shown); return; }
     g.innerHTML = '';
     const W = 640, Hh = 120, X = (i) => (n ? (i / n) * W : 0), Y = (p) => (1 - p) * Hh;
@@ -781,7 +838,8 @@
     const box = $('review');
     const ps = positions();
     const n = ps.length - 1, k = viewing() ? view : n;
-    if (!aiReady || (!viewing() && !winner && !$('optLiveEval').checked) || !evalCache.get(shown)) {
+    if (!aiReady || (!viewing() && !winner && !$('optLiveEval').checked) || !evalCache.get(shown) ||
+        (online && online.color && !winner)) {
       box.hidden = true;
       return;
     }
@@ -837,8 +895,15 @@
     $('btnNoPull').disabled = !pending || !noPull.ok;
     $('btnNoPull').title = pending && !noPull.ok ? noPull.reason : '';
     $('btnCancel').disabled = !pending;
-    $('btnHintAI').disabled = !aiReady || !!winner || thinking || aiTurn() || viewing();
-    $('btnUndo').disabled = (history.length === 0 && !pending) || viewing();
+    const inGame = online && online.color && !winner; // 連線對戰中的棋手：不能悔棋、提示、看勝率
+    $('btnHintAI').disabled = !aiReady || !!winner || thinking || aiTurn() || viewing() || !!online;
+    $('btnUndo').disabled = (history.length === 0 && !pending) || viewing() || !!online;
+    $('btnBranch').hidden = !!online;
+    $('btnNew').disabled = !!online;
+    $('optMode').disabled = !!online || !aiReady;
+    $('btnNew').title = online ? '連線對戰中，請先離開房間' : '';
+    $('btnAnalyze').disabled = !aiReady || inGame;
+    $('optLiveEval').disabled = !aiReady || inGame;
     const n = state.moves.length, cur = viewing() ? view : n;
     $('navLabel').textContent = viewing() ? `第 ${view} / ${n} 手` : `共 ${n} 手`;
     $('navFirst').disabled = $('navPrev').disabled = cur === 0;
@@ -950,7 +1015,271 @@
     else if (e.key === 'End') { e.preventDefault(); setView(null); }
   });
 
+  // ---------- 連線對戰／觀戰 ----------
+  const ROOMKEY = 'symgo-room';
+  const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+  const lsSet = (k, v) => { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* 略過 */ } };
+
+  async function api(path, body) {
+    const r = await fetch(API_BASE + path, body === undefined ? undefined : {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `連線失敗（${r.status}）`);
+    return j;
+  }
+  const nick = () => $('nick').value.trim().slice(0, 20) || '匿名';
+  const seatName = (st, s) => (st && st.seats[s] ? st.seats[s].name : null);
+  const bothSeated = () => online && online.room && online.room.seats[1] && online.room.seats[2];
+  const myOnlineTurn = () => online && online.color && bothSeated() && !online.room.result && !winner &&
+    state.turn === online.color && !viewing();
+  function youWon() {
+    if (!online || !online.color || !winner) return '';
+    return winner === online.color ? '你贏了！' : '你輸了。';
+  }
+  function onlineTurnMsg() {
+    if (!online || !online.room) return '連線中…';
+    const st = online.room;
+    if (!online.color) {
+      if (!bothSeated()) return `觀戰中：等待棋手加入（房間 ${online.code}）。`;
+      return `觀戰中：輪到${NAME[state.turn]}方（${seatName(st, state.turn)}）。`;
+    }
+    if (!bothSeated()) return `等待對手加入。把房間代碼 ${online.code} 或邀請連結傳給朋友。`;
+    if (state.turn === online.color) return `輪到你了（你執${NAME[online.color]}），點選空格下子。`;
+    return `等待對手（${seatName(st, state.turn)}，執${NAME[state.turn]}）下棋…`;
+  }
+
+  function sendOnlineMove(ply, move) {
+    const o = online;
+    api(`api/rooms/${o.code}/move`, { token: o.token, ply, move }).catch((e) => {
+      if (online !== o) return;
+      setMsg(`這手沒有送出：${e.message}。已恢復成伺服器上的棋局。`, 'err');
+      if (o.room) syncMoves(o.room.moves, true);
+    });
+  }
+
+  // 依伺服器的棋步重建棋局（相同就不動）
+  function syncMoves(moves, force) {
+    if (!force && JSON.stringify(moves) === JSON.stringify(state.path)) return false;
+    // 若伺服器只是比本地多幾手，就接著下；否則從頭重建
+    const same = moves.length >= state.path.length &&
+      JSON.stringify(moves.slice(0, state.path.length)) === JSON.stringify(state.path);
+    if (!same || force) { state = initialState(); history = []; winner = null; }
+    for (let i = state.path.length; i < moves.length; i++) {
+      const m = moves[i];
+      history.push(state);
+      state = nextState(state, m.r, m.c, { pull: m.pull });
+    }
+    pending = null;
+    if (view !== null && view >= state.moves.length) view = null;
+    startTurn();
+    return true;
+  }
+
+  function onRoomState(st) {
+    if (!online) return;
+    const first = !online.room;
+    online.room = st;
+    online.color = st.you || 0;
+    if (online.gameNo !== st.gameNo) {
+      // 新的一局（再來一局）
+      online.gameNo = st.gameNo;
+      state = initialState(); history = []; winner = null; view = null; pending = null;
+      syncMoves(st.moves, true);
+    } else {
+      const changed = syncMoves(st.moves);
+      if (!changed && (first || !winner)) startTurn();
+    }
+    if (st.result && st.result.reason === 'resign' && !winner) {
+      winner = st.result.winner;
+      setMsg(`${NAME[G.other(winner)]}方（${seatName(st, G.other(winner))}）認輸，${NAME[winner]}方獲勝！${youWon()}`, 'win');
+      if (aiReady) analyzeGame();
+      render();
+    }
+    renderOnline();
+  }
+
+  function connectRoom() {
+    const o = online;
+    const url = `${API_BASE}api/rooms/${o.code}/events${o.token ? `?token=${encodeURIComponent(o.token)}` : ''}`;
+    o.es = new EventSource(url);
+    o.es.addEventListener('state', (e) => { if (online === o) onRoomState(JSON.parse(e.data)); });
+    o.es.onopen = () => { if (online === o) { o.connected = true; renderOnline(); } };
+    o.es.onerror = () => {
+      if (online !== o) return;
+      o.connected = false;
+      if (o.es.readyState === EventSource.CLOSED) {
+        // 伺服器明確拒絕（例如房間已過期）
+        leaveRoom();
+        setMsg(`無法進入房間 ${o.code}（可能已過期或伺服器重新啟動）。`, 'err');
+        return;
+      }
+      renderOnline();
+    };
+  }
+
+  function enterRoom(code, token, color) {
+    if (online) leaveRoom(true);
+    cancelAI();
+    online = { code, token, color, room: null, gameNo: null, connected: false };
+    lsSet(ROOMKEY, token ? JSON.stringify({ code, token }) : null);
+    const u = new URL(location.href);
+    u.searchParams.set('room', code);
+    history_replace(u);
+    state = initialState(); history = []; winner = null; view = null; pending = null;
+    setMsg('連線中…');
+    connectRoom();
+    renderOnline();
+    render();
+  }
+  const history_replace = (u) => { try { window.history.replaceState(null, '', u.href); } catch { /* 略過 */ } };
+
+  function leaveRoom(silent) {
+    if (!online) return;
+    if (online.es) online.es.close();
+    online = null;
+    lsSet(ROOMKEY, null);
+    const u = new URL(location.href);
+    u.searchParams.delete('room');
+    history_replace(u);
+    renderOnline();
+    if (!silent) { newGame(); refreshRooms(); }
+  }
+
+  async function joinRoom(code, asPlayer) {
+    code = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z0-9]{5}$/.test(code)) { setMsg('房間代碼是 5 個英數字。', 'err'); return; }
+    let token = null, color = 0;
+    try {
+      const saved = JSON.parse(lsGet(ROOMKEY) || 'null');
+      if (saved && saved.code === code) token = saved.token;
+    } catch { /* 略過 */ }
+    if (asPlayer || token) {
+      try {
+        const j = await api(`api/rooms/${code}/join`, { name: nick(), token });
+        token = j.token; color = j.color;
+      } catch (e) {
+        if (/已滿/.test(e.message)) { token = null; color = 0; } else { setMsg(e.message, 'err'); return; }
+      }
+    }
+    enterRoom(code, token, color);
+    if (asPlayer && !color) setMsg('房間已滿，改為觀戰。');
+  }
+
+  async function createRoom() {
+    try {
+      const j = await api('api/rooms', { name: nick(), color: $('newColor').value });
+      enterRoom(j.code, j.token, j.color);
+    } catch (e) { setMsg(`無法建立房間：${e.message}`, 'err'); }
+  }
+
+  function renderOnline() {
+    if (API_BASE === null) return;
+    $('lobby').hidden = !!online;
+    $('roomBox').hidden = !online;
+    if (!online) return;
+    const st = online.room;
+    $('roomCode').textContent = online.code;
+    const seats = $('roomSeats');
+    seats.innerHTML = '';
+    for (const s of [BLACK, WHITE]) {
+      const d = document.createElement('div');
+      d.className = 'seat';
+      const info = st && st.seats[s];
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      dot.style.background = info ? (info.online ? '#27ae60' : '#bbb') : 'transparent';
+      d.appendChild(dot);
+      d.appendChild(document.createTextNode(`${NAME[s]}：`));
+      const nm = document.createElement('b');
+      nm.textContent = info ? info.name : '（等待加入）';
+      d.appendChild(nm);
+      if (online.color === s) d.appendChild(document.createTextNode('（你）'));
+      if (info && !info.online) d.appendChild(document.createTextNode(' 離線'));
+      seats.appendChild(d);
+    }
+    const parts = [];
+    if (!online.color) parts.push('你正在觀戰');
+    if (st) parts.push(`觀戰人數 ${st.spectators}`);
+    if (!online.connected) parts.push('⚠ 連線中斷，正在重新連線…');
+    $('roomInfo').textContent = parts.join('・');
+    const over = !!(st && st.result) || !!winner;
+    $('btnResign').hidden = !online.color;
+    $('btnResign').disabled = !bothSeated() || over;
+    $('btnRematch').hidden = !online.color;
+    $('btnRematch').disabled = !over;
+  }
+
+  async function refreshRooms() {
+    if (API_BASE === null || online) return;
+    const box = $('roomList');
+    let list;
+    try { list = await api('api/rooms'); } catch (e) {
+      box.textContent = `無法連到伺服器（${e.message}）`;
+      return;
+    }
+    box.innerHTML = '';
+    if (!list.length) { box.textContent = '目前沒有房間，建立一個吧！'; return; }
+    for (const r of list) {
+      const row = document.createElement('div');
+      row.className = 'room';
+      const label = document.createElement('span');
+      const status = r.result ? '已結束' : r.waiting ? '等待對手' : `對戰中・${r.moves} 手`;
+      label.textContent = `${r.code}　${r.black || '？'} vs ${r.white || '？'}　${status}` +
+        (r.spectators ? `・${r.spectators} 人觀戰` : '');
+      row.appendChild(label);
+      if (r.waiting) {
+        const bj = document.createElement('button');
+        bj.textContent = '加入';
+        bj.addEventListener('click', () => joinRoom(r.code, true));
+        row.appendChild(bj);
+      }
+      const bw = document.createElement('button');
+      bw.textContent = '觀戰';
+      bw.addEventListener('click', () => joinRoom(r.code, false));
+      row.appendChild(bw);
+      box.appendChild(row);
+    }
+  }
+
+  if (API_BASE !== null) {
+    $('onlineBox').hidden = false;
+    $('nick').value = lsGet('symgo-nick') || '';
+    $('nick').addEventListener('change', () => lsSet('symgo-nick', $('nick').value.trim().slice(0, 20)));
+    $('btnCreate').addEventListener('click', createRoom);
+    $('btnJoin').addEventListener('click', () => joinRoom($('joinCode').value, true));
+    $('btnWatch').addEventListener('click', () => joinRoom($('joinCode').value, false));
+    $('joinCode').addEventListener('keydown', (e) => { if (e.key === 'Enter') joinRoom($('joinCode').value, true); });
+    $('btnRefreshRooms').addEventListener('click', refreshRooms);
+    $('btnLeave').addEventListener('click', () => leaveRoom());
+    $('btnResign').addEventListener('click', async () => {
+      if (!online || !online.color) return;
+      try { await api(`api/rooms/${online.code}/resign`, { token: online.token }); } catch (e) { setMsg(e.message, 'err'); }
+    });
+    $('btnRematch').addEventListener('click', async () => {
+      if (!online || !online.color) return;
+      try { await api(`api/rooms/${online.code}/rematch`, { token: online.token }); } catch (e) { setMsg(e.message, 'err'); }
+    });
+    $('btnCopyLink').addEventListener('click', async () => {
+      const u = new URL(location.href);
+      u.search = '';
+      u.searchParams.set('room', online.code);
+      try { await navigator.clipboard.writeText(u.href); setMsg(`已複製邀請連結：${u.href}`); }
+      catch { setMsg(`邀請連結：${u.href}`); }
+    });
+    setInterval(() => { if (!online && $('onlineBox').open) refreshRooms(); }, 10000);
+  }
+
   newGame();
+  if (API_BASE !== null) {
+    // 打開邀請連結或重新整理時，自動回到房間
+    const code = new URLSearchParams(location.search).get('room');
+    let saved = null;
+    try { saved = JSON.parse(lsGet(ROOMKEY) || 'null'); } catch { /* 略過 */ }
+    if (code) joinRoom(code, true);
+    else if (saved && saved.code) joinRoom(saved.code, true);
+    else refreshRooms();
+  }
 })();
 </script>
 </body>
