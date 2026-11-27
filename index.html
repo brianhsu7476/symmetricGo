@@ -143,6 +143,10 @@
       綠點：拉動後合法的落點（數字為步數）；紅點：會違反規則 4；黃點「?」：多顆棋子可拉到同一格，需先點選棋子。<br>
       橘色圈：可被拉的棋子，點它可只顯示它的落點。×：該格無任何合法下法。
     </div>
+    <div class="legend" id="saveNote" hidden>
+      本站會保存所有對局紀錄（棋步、對手設定與一個匿名玩家代號，不含姓名或 IP），用來研究與訓練電腦。
+      <span id="saveStatus"></span>
+    </div>
     <details>
       <summary>規則</summary>
       <ol>
@@ -156,6 +160,7 @@
   </div>
 </div>
 
+<script src="config.js"></script>
 <script src="logic.js"></script>
 <script src="model.js"></script>
 <script src="ai.js"></script>
@@ -276,8 +281,123 @@
     axes: $('optAxes').checked, hint: $('optHint').checked, pierce: true,
   });
 
+  // ---------- 對局紀錄上傳 ----------
+  // 由 server.js 提供網頁時上傳到同一個網站；在 GitHub Pages 上時上傳到 config.js 設定的伺服器。
+  // 伺服器連不上時，紀錄暫存在瀏覽器（localStorage），之後自動補傳。
+  const API_URL = (() => {
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') return null;
+    if (!location.hostname.endsWith('github.io')) return 'api/games';
+    const cfg = String(window.SYMGO_API || '').trim();
+    if (!cfg) return null;
+    try { return new URL('api/games', cfg.endsWith('/') ? cfg : cfg + '/').href; } catch { return null; }
+  })();
+  let SAVE_ENABLED = !!API_URL;
+  const randId = () => (crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    (x) => x.toString(16).padStart(2, '0')).join('')).replace(/[^A-Za-z0-9]/g, '');
+  let playerId = null;
+  try { playerId = localStorage.getItem('symgo-player'); } catch { /* 無法使用 localStorage */ }
+  if (!playerId || !/^[A-Za-z0-9_-]{8,64}$/.test(playerId)) {
+    playerId = randId();
+    try { localStorage.setItem('symgo-player', playerId); } catch { /* 略過 */ }
+  }
+  const modelId = (() => {
+    const m = window.SYMGO_MODEL;
+    return m ? `h${m.H1 || m.H}x${m.H2 || 0}-${(m.H1 === undefined ? m.b2 : m.b3).toFixed(6)}` : '';
+  })();
+
+  const QKEY = 'symgo-pending', QMAX = 100;
+  const loadQueue = () => { try { return JSON.parse(localStorage.getItem(QKEY) || '{}'); } catch { return {}; } };
+  const storeQueue = (q) => { try { localStorage.setItem(QKEY, JSON.stringify(q)); } catch { /* 略過 */ } };
+  function enqueue(payload) {
+    const q = loadQueue();
+    q[payload.id] = { t: Date.now(), payload };
+    const ids = Object.keys(q).sort((a, b) => q[a].t - q[b].t);
+    while (ids.length > QMAX) delete q[ids.shift()];
+    storeQueue(q);
+  }
+  function dequeue(id) {
+    const q = loadQueue();
+    if (q[id]) { delete q[id]; storeQueue(q); }
+  }
+  const queuedCount = () => Object.keys(loadQueue()).length;
+
+  // 回傳 'ok' | 'retry'（暫時失敗，稍後補傳）| 'drop'（資料被拒絕，不再重試）| 'disable'（沒有後端）
+  async function postGame(payload) {
+    try {
+      const r = await fetch(API_URL, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), keepalive: true,
+      });
+      if (r.ok) return 'ok';
+      if (r.status === 404 || r.status === 405) return 'disable';
+      if (r.status >= 400 && r.status < 500 && r.status !== 429) return 'drop';
+      return 'retry';
+    } catch {
+      return 'retry'; // 網路錯誤或伺服器當機
+    }
+  }
+  function disableSaving() {
+    SAVE_ENABLED = false;
+    $('saveNote').hidden = true;
+  }
+  let flushing = false;
+  async function flushQueue() {
+    if (!SAVE_ENABLED || flushing) return;
+    flushing = true;
+    const q = loadQueue();
+    for (const id of Object.keys(q)) {
+      if (id === gameId) continue; // 進行中的這局由 saveGame 處理
+      const res = await postGame(q[id].payload);
+      if (res === 'ok' || res === 'drop') dequeue(id);
+      else if (res === 'disable') { disableSaving(); break; }
+      else break; // 還是連不上，下次再試
+    }
+    flushing = false;
+  }
+
+  let gameId = randId(), saveTimer = null, saving = false, saveAgain = false;
+  function scheduleSave() {
+    if (!SAVE_ENABLED || !state.path.length) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveGame, 300);
+  }
+  async function saveGame() {
+    if (!SAVE_ENABLED) return;
+    if (saving) { saveAgain = true; return; }
+    saving = true;
+    const payload = {
+      id: gameId, player: playerId, mode: $('optMode').value, level: +$('optLevel').value, model: modelId,
+      moves: state.path,
+    };
+    const res = await postGame(payload);
+    const st = $('saveStatus');
+    st.style.color = '';
+    if (res === 'ok') {
+      dequeue(payload.id);
+      st.textContent = `（已保存 ${payload.moves.length} 手）`;
+      flushQueue();
+    } else if (res === 'retry') {
+      enqueue(payload);
+      st.textContent = `（伺服器暫時連不上，紀錄先存在這台裝置，之後會自動補傳；待補傳 ${queuedCount()} 局）`;
+      st.style.color = '#b9770e';
+    } else if (res === 'drop') {
+      dequeue(payload.id);
+      st.textContent = '（伺服器拒絕了這筆紀錄）';
+      st.style.color = '#c0392b';
+    } else {
+      disableSaving();
+    }
+    saving = false;
+    if (saveAgain) { saveAgain = false; saveGame(); }
+  }
+  if (SAVE_ENABLED) {
+    $('saveNote').hidden = false;
+    setTimeout(flushQueue, 1500);
+    setInterval(flushQueue, 60000);
+  }
+
   function newGame() {
-    state = { board: G.newBoard(), turn: BLACK, last: null, moves: [] };
+    gameId = randId();
+    state = { board: G.newBoard(), turn: BLACK, last: null, moves: [], path: [] };
     history = [];
     pending = null;
     winner = null;
@@ -315,6 +435,7 @@
   }
 
   function startTurn() {
+    scheduleSave();
     legal = G.legalCells(state.board, state.turn, opt().pierce);
     if (!legal.some((x) => x)) {
       winner = G.other(state.turn);
@@ -389,6 +510,7 @@
       board, turn: G.other(state.turn),
       last: { r, c, pull: o.pull },
       moves: state.moves.concat(desc),
+      path: state.path.concat({ r, c, pull: o.pull ? { from: o.pull.from, to: o.pull.to } : null }),
     };
     pending = null;
     startTurn();

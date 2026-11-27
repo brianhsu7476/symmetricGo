@@ -4,3 +4,4 @@ train/*.bin.r*
 train/*.tmp
 train/train.log
 train/exp/
+data/

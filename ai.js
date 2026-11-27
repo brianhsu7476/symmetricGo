@@ -201,13 +201,38 @@
 
   // ---------- 價值網路 ----------
   let net = null;
+  // 新格式：H1, H2, W1, b1, WE, W2 (H1×H2), b2, W3, b3；舊格式：H, W1, b1, WE, W2 (H), b2
   function loadNet(m) {
     if (!m || m.N !== N) return false;
+    const old = m.H1 === undefined;
     net = {
-      H: m.H, NE: m.NE, W1: Float32Array.from(m.W1), b1: Float32Array.from(m.b1),
-      WE: Float32Array.from(m.WE), W2: Float32Array.from(m.W2), b2: m.b2,
+      H: old ? m.H : m.H1, H2: old ? 0 : m.H2, NE: m.NE,
+      W1: Float32Array.from(m.W1), b1: Float32Array.from(m.b1), WE: Float32Array.from(m.WE),
+      W2: old ? new Float32Array(0) : Float32Array.from(m.W2),
+      b2: old ? new Float32Array(0) : Float32Array.from(m.b2),
+      W3: Float32Array.from(old ? m.W2 : m.W3), b3: old ? m.b2 : m.b3,
     };
+    net.z2 = new Float32Array(Math.max(1, net.H2));
     return true;
+  }
+  // 由第一層 acc 算出 V（輪到下的一方的勝率）
+  function head(acc) {
+    const H = net.H, H2 = net.H2, W3 = net.W3;
+    let out = net.b3;
+    if (!H2) {
+      for (let h = 0; h < H; h++) if (acc[h] > 0) out += W3[h] * acc[h];
+      return sigm(out);
+    }
+    const z2 = net.z2, W2 = net.W2;
+    z2.set(net.b2);
+    for (let h = 0; h < H; h++) {
+      const a = acc[h];
+      if (a <= 0) continue;
+      const o = h * H2;
+      for (let j = 0; j < H2; j++) z2[j] += a * W2[o + j];
+    }
+    for (let j = 0; j < H2; j++) if (z2[j] > 0) out += W3[j] * z2[j];
+    return sigm(out);
   }
   const sigm = (x) => 1 / (1 + Math.exp(-x));
   function extrasIdx(xn, xa, yn) {
@@ -219,7 +244,7 @@
     const ci = compInfo(b, p);
     const moves = genMoves(b, p, ci, false);
     if (!moves.length) return moves;
-    const X = 3 - p, cx = compInfo(b, X), H = net.H, W1 = net.W1, WE = net.WE, W2 = net.W2;
+    const X = 3 - p, cx = compInfo(b, X), H = net.H, W1 = net.W1, WE = net.WE;
     const base = Float32Array.from(net.b1);
     for (let i = 0; i < NN; i++) {
       if (!b[i]) continue;
@@ -243,9 +268,7 @@
         const off = m.own ? NN : 0, of = (off + m.f) * H, ot = (off + m.t) * H;
         for (let h = 0; h < H; h++) acc[h] += W1[ot + h] - W1[of + h];
       }
-      let out = net.b2;
-      for (let h = 0; h < H; h++) if (acc[h] > 0) out += W2[h] * acc[h];
-      m.score = 1 - sigm(out) + Math.random() * 1e-4;
+      m.score = 1 - head(acc) + Math.random() * 1e-4;
     }
     return moves;
   }

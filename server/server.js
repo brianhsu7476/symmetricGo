@@ -1,0 +1,284 @@
+#!/usr/bin/env node
+// 對稱棋伺服器：提供網頁並保存所有對局紀錄。無任何外部相依套件（Node.js >= 18）。
+//
+// 環境變數：
+//   PORT         監聽的 port（預設 7007）
+//   HOST         監聽的位址（預設 0.0.0.0；放在 nginx 後面建議設 127.0.0.1）
+//   DATA_DIR     紀錄存放的資料夾（預設 <專案>/data）
+//   ADMIN_TOKEN  管理用 API 的密碼。未設定時讀取 DATA_DIR/admin_token，
+//                檔案不存在就自動產生一組（權限 600，只有你自己讀得到）
+//   TRUST_PROXY  設為 1 時以 X-Forwarded-For 判斷來源 IP（放在 nginx / 通道後面時使用，只用於限流）
+//   ALLOWED_ORIGINS  允許跨網域上傳紀錄的網頁來源，以逗號分隔
+//                （預設 https://brianhsu7476.github.io，讓 GitHub Pages 上的網頁能上傳）
+//
+// 資料：
+//   DATA_DIR/games/<id>.json   每局最新狀態（含棋步、勝負、時間、模式…）
+//   DATA_DIR/games/<id>.txt    同一局的棋譜文字，可直接給 `symgo analyze` 讀
+//   DATA_DIR/log/<日期>.jsonl  每次上傳都追加一行（含悔棋前的棋步），只增不改
+//
+// 多人共用的主機：所有資料檔都只有啟動伺服器的使用者能讀寫（資料夾 700、檔案 600）。
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+const G = require('../logic.js');
+
+const ROOT = path.resolve(__dirname, '..');
+const PORT = +process.env.PORT || 7007;
+const HOST = process.env.HOST || '0.0.0.0';
+const DATA = path.resolve(process.env.DATA_DIR || path.join(ROOT, 'data'));
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const ALLOWED_ORIGINS = new Set((process.env.ALLOWED_ORIGINS || 'https://brianhsu7476.github.io')
+  .split(',').map((x) => x.trim().replace(/\/+$/, '')).filter(Boolean));
+const GAMES_DIR = path.join(DATA, 'games');
+const LOG_DIR = path.join(DATA, 'log');
+
+// 之後建立的檔案與資料夾，其他使用者都無法讀取
+process.umask(0o077);
+for (const d of [DATA, GAMES_DIR, LOG_DIR]) {
+  fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(d, 0o700); } catch { /* 不是自己的資料夾就略過 */ }
+}
+
+// 管理密碼：環境變數優先，否則讀取（或產生）DATA_DIR/admin_token
+const TOKEN_FILE = path.join(DATA, 'admin_token');
+const ADMIN_TOKEN = (() => {
+  if (process.env.ADMIN_TOKEN) return process.env.ADMIN_TOKEN;
+  try { return fs.readFileSync(TOKEN_FILE, 'utf8').trim(); } catch { /* 尚未產生 */ }
+  const t = require('crypto').randomBytes(24).toString('hex');
+  fs.writeFileSync(TOKEN_FILE, t + '\n', { mode: 0o600 });
+  return t;
+})();
+
+// ---------------- 靜態檔案 ----------------
+const STATIC = {
+  '/': 'index.html', '/index.html': 'index.html',
+  '/logic.js': 'logic.js', '/ai.js': 'ai.js', '/model.js': 'model.js', '/config.js': 'config.js',
+};
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
+const fileCache = new Map(); // 檔名 -> { mtimeMs, size, raw, gz, etag }
+
+function loadStatic(name) {
+  const full = path.join(ROOT, name);
+  const st = fs.statSync(full);
+  const c = fileCache.get(name);
+  if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) return c;
+  const raw = fs.readFileSync(full);
+  const entry = {
+    mtimeMs: st.mtimeMs, size: st.size, raw, gz: zlib.gzipSync(raw, { level: 9 }),
+    etag: `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`,
+  };
+  fileCache.set(name, entry);
+  return entry;
+}
+
+function serveStatic(req, res, name) {
+  let f;
+  try { f = loadStatic(name); } catch { return send(res, 404, '找不到檔案'); }
+  const headers = {
+    'Content-Type': TYPES[path.extname(name)] || 'application/octet-stream',
+    'Cache-Control': 'no-cache', ETag: f.etag, Vary: 'Accept-Encoding',
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (req.headers['if-none-match'] === f.etag) { res.writeHead(304, headers); return res.end(); }
+  const gz = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+  if (gz) headers['Content-Encoding'] = 'gzip';
+  const body = gz ? f.gz : f.raw;
+  headers['Content-Length'] = body.length;
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
+// ---------------- 工具 ----------------
+function send(res, code, body, type = 'text/plain; charset=utf-8') {
+  const buf = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+  res.writeHead(code, { 'Content-Type': typeof body === 'string' ? type : 'application/json; charset=utf-8',
+    'Content-Length': buf.length, 'Cache-Control': 'no-store' });
+  res.end(buf);
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(Object.assign(new Error('資料太大'), { code: 413 })); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function writeAtomic(file, data) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, data);
+  fs.renameSync(tmp, file);
+}
+
+const clientIp = (req) =>
+  (TRUST_PROXY && (req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '';
+
+// 簡單限流：每個 IP 每分鐘最多 600 次上傳（IP 只放在記憶體裡，不寫入檔案）
+const hits = new Map();
+function rateLimited(ip) {
+  const now = Date.now();
+  let h = hits.get(ip);
+  if (!h || now - h.start > 60000) { h = { start: now, n: 0 }; hits.set(ip, h); }
+  return ++h.n > 600;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, h] of hits) if (now - h.start > 60000) hits.delete(ip);
+}, 60000).unref();
+
+const coord = (r, c) => String.fromCharCode(65 + c) + (r + 1);
+const NAME = { 1: '黑', 2: '白' };
+const ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const isInt = (x, lo, hi) => Number.isInteger(x) && x >= lo && x <= hi;
+const isPos = (p) => p && isInt(p.r, 0, G.N - 1) && isInt(p.c, 0, G.N - 1);
+
+// 用規則重放棋步；不合法則丟出錯誤。回傳棋譜文字與勝負。
+function replay(moves) {
+  let b = G.newBoard(), p = G.BLACK;
+  const lines = [];
+  moves.forEach((m, i) => {
+    if (!m || !isPos(m) || (m.pull != null && !(isPos(m.pull.from) && isPos(m.pull.to))))
+      throw new Error(`第 ${i + 1} 手格式錯誤`);
+    const opts = G.legalOptionsAt(b, m.r, m.c, p, true);
+    const o = opts.find((x) => (m.pull == null ? !x.pull : x.pull &&
+      x.pull.from.r === m.pull.from.r && x.pull.from.c === m.pull.from.c &&
+      x.pull.to.r === m.pull.to.r && x.pull.to.c === m.pull.to.c));
+    if (!o) throw new Error(`第 ${i + 1} 手不合法`);
+    let line = `${i + 1}. ${NAME[p]} ${coord(m.r, m.c)}`;
+    if (o.pull) line += `，拉 ${coord(o.pull.from.r, o.pull.from.c)}→${coord(o.pull.to.r, o.pull.to.c)}`;
+    lines.push(line);
+    b = G.applyMove(b, m.r, m.c, p, o);
+    p = G.other(p);
+  });
+  const over = moves.length > 0 && !G.legalCells(b, p, true).some((x) => x);
+  const winner = over ? G.other(p) : null;
+  if (over) lines.push(`# 結果：${NAME[winner]}勝（${NAME[p]}方無棋可下）`);
+  return { text: lines.join('\n') + '\n', finished: over, winner: winner ? NAME[winner] : null };
+}
+
+const str = (x, max) => (typeof x === 'string' ? x.slice(0, max) : '');
+
+// ---------------- API ----------------
+async function postGame(req, res) {
+  if (rateLimited(clientIp(req))) return send(res, 429, { error: '太多請求，請稍後再試' });
+  let body;
+  try { body = JSON.parse(await readBody(req, 64 * 1024)); } catch (e) {
+    return send(res, e.code || 400, { error: e.code ? e.message : 'JSON 格式錯誤' });
+  }
+  const { id, player, moves } = body || {};
+  if (!ID_RE.test(id || '')) return send(res, 400, { error: 'id 格式錯誤' });
+  if (player && !ID_RE.test(player)) return send(res, 400, { error: 'player 格式錯誤' });
+  if (!Array.isArray(moves) || moves.length > G.N * G.N + 5) return send(res, 400, { error: 'moves 格式錯誤' });
+  let rep;
+  try { rep = replay(moves); } catch (e) { return send(res, 400, { error: e.message }); }
+
+  const now = new Date().toISOString();
+  const file = path.join(GAMES_DIR, `${id}.json`);
+  let prev = null;
+  try { prev = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* 新的一局 */ }
+  if (prev && prev.player && prev.player !== player) return send(res, 409, { error: 'id 已被使用' });
+
+  const rec = {
+    id,
+    player: player || (prev && prev.player) || null,
+    nickname: str(body.nickname, 40) || (prev && prev.nickname) || null,
+    mode: str(body.mode, 20),
+    level: Number.isInteger(body.level) ? body.level : null,
+    model: str(body.model, 64),
+    createdAt: (prev && prev.createdAt) || now,
+    updatedAt: now,
+    uploads: ((prev && prev.uploads) || 0) + 1,
+    maxMoves: Math.max(moves.length, (prev && prev.maxMoves) || 0), // 曾經下到的最多手數（悔棋前）
+    finished: rep.finished,
+    winner: rep.winner,
+    moves,
+    record: rep.text,
+  };
+  writeAtomic(file, JSON.stringify(rec, null, 1));
+  writeAtomic(path.join(GAMES_DIR, `${id}.txt`), rep.text);
+  fs.appendFileSync(path.join(LOG_DIR, `${now.slice(0, 10)}.jsonl`),
+    JSON.stringify({ t: now, id, player: rec.player, mode: rec.mode, level: rec.level, model: rec.model,
+      n: moves.length, finished: rep.finished, winner: rep.winner, moves }) + '\n');
+  send(res, 200, { ok: true, finished: rep.finished, winner: rep.winner });
+}
+
+function isAdmin(req, url) {
+  if (!ADMIN_TOKEN) return false;
+  const auth = req.headers.authorization || '';
+  const tok = auth.startsWith('Bearer ') ? auth.slice(7) : url.searchParams.get('token') || '';
+  const a = Buffer.from(tok), b = Buffer.from(ADMIN_TOKEN);
+  return a.length === b.length && require('crypto').timingSafeEqual(a, b);
+}
+
+function adminList(res) {
+  const out = [];
+  for (const f of fs.readdirSync(GAMES_DIR)) {
+    if (!f.endsWith('.json')) continue;
+    try {
+      const g = JSON.parse(fs.readFileSync(path.join(GAMES_DIR, f), 'utf8'));
+      out.push({ id: g.id, player: g.player, nickname: g.nickname, mode: g.mode, level: g.level,
+        createdAt: g.createdAt, updatedAt: g.updatedAt, moves: g.moves.length, maxMoves: g.maxMoves,
+        finished: g.finished, winner: g.winner });
+    } catch { /* 略過壞掉的檔案 */ }
+  }
+  out.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+  send(res, 200, out);
+}
+
+// ---------------- 路由 ----------------
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://x');
+    const p = url.pathname;
+    // 跨網域（GitHub Pages）上傳：只允許 ALLOWED_ORIGINS 裡的來源
+    const origin = req.headers.origin;
+    if (p === '/api/games' && origin && ALLOWED_ORIGINS.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, { 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type',
+          'Access-Control-Max-Age': '86400' });
+        return res.end();
+      }
+    }
+    if (p === '/api/health') res.setHeader('Access-Control-Allow-Origin', '*');
+    if (p === '/api/games' && req.method === 'POST') return await postGame(req, res);
+    if (p === '/api/health') return send(res, 200, { ok: true });
+    if (p.startsWith('/api/admin/')) {
+      if (!isAdmin(req, url)) return send(res, 403, { error: '需要管理密碼' });
+      if (p === '/api/admin/games') return adminList(res);
+      const m = p.match(/^\/api\/admin\/games\/([A-Za-z0-9_-]{8,64})\.(txt|json)$/);
+      if (m) {
+        try {
+          return send(res, 200, fs.readFileSync(path.join(GAMES_DIR, `${m[1]}.${m[2]}`), 'utf8'),
+            m[2] === 'txt' ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8');
+        } catch { return send(res, 404, { error: '找不到這局' }); }
+      }
+      return send(res, 404, { error: '找不到' });
+    }
+    if ((req.method === 'GET' || req.method === 'HEAD') && STATIC[p]) return serveStatic(req, res, STATIC[p]);
+    send(res, 404, '找不到頁面');
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) send(res, 500, { error: '伺服器錯誤' });
+  }
+});
+
+server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE') console.error(`port ${PORT} 已被其他程式使用（可能是主機上的其他人），請用 PORT=其他號碼 啟動`);
+  else console.error(e);
+  process.exit(1);
+});
+server.listen(PORT, HOST, () => {
+  console.log(`對稱棋伺服器：http://${HOST}:${PORT}  資料夾：${DATA}`);
+  console.log(`管理密碼：${process.env.ADMIN_TOKEN ? '使用環境變數 ADMIN_TOKEN' : `存在 ${TOKEN_FILE}（只有你能讀）`}`);
+});

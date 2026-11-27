@@ -1,0 +1,13 @@
+# systemd 使用者服務：以 userspace 模式執行 Tailscale（不需要 root）。安裝方式見 server/README.md。
+[Unit]
+Description=Tailscale (userspace) for symmetric Go
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/tailscale/tailscaled --tun=userspace-networking --statedir=%h/.tailscale --socket=%h/.tailscale/tailscaled.sock
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

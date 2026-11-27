@@ -1,0 +1,18 @@
+# systemd 使用者服務（不需要 root）。安裝方式見 server/README.md。
+[Unit]
+Description=Symmetric Go web server (port 7007)
+After=network.target
+
+[Service]
+Type=simple
+# %h = 你的家目錄；專案不在 ~/symmetricGo 的話請修改
+WorkingDirectory=%h/symmetricGo
+# node 若不在 /usr/bin（例如用 nvm 安裝），改成 `which node` 的完整路徑
+ExecStart=/usr/bin/node server/server.js
+Environment=PORT=7007
+UMask=0077
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

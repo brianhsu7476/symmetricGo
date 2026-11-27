@@ -2,13 +2,15 @@
  * 對稱棋 自我對弈訓練程式
  *
  * 策略：價值網路 V(局面) = 輪到下的一方獲勝機率（MLP：450 個棋子輸入 + 26 個
- * 連通塊特徵 → 64 個隱藏單元 → sigmoid）。下棋時列舉所有合法著法，以
+ * 連通塊特徵 → h1 個隱藏單元 →（可選）h2 個隱藏單元 → sigmoid）。下棋時列舉所有合法著法，以
  * 1 - V(下完後的局面) 評分，並檢查「下完後對手無合法著法」的一步殺。
  * 訓練：多執行緒自我對弈 + TD(λ)，用棋盤 8 種對稱做資料增強。
  *
  * 用法：
  *   ./symgo train   [-m model.bin] [-r 回合數] [-g 每回合局數] [-t 執行緒數] [--fresh]
  *                   [--target search|td]（學習目標：搜尋值（預設）或網路的 TD 估計）[--lambda λ]
+ *                   [--h1 N --h2 M]（網路大小，新模型用；h2 = 0 為單層，預設 64/0）
+ *                   [--init-from old.bin --h1 N --h2 M]（由舊的單層模型擴充成較大的網路，保留原本的判斷）
  *   ./symgo eval    [-m model.bin] [-n 局數] [--vs random|heur|<另一個model.bin>] [--k2 K] [--vs-k2 K]
  *   （train/eval/analyze 皆可用 --k2 K 設定第二層搜尋寬度，0 = 只看一層，預設 8）
  *   ./symgo analyze [-m model.bin] 棋譜.txt      # 棋譜格式同網頁紀錄
@@ -29,7 +31,6 @@
 #define MAXCOMP 9
 #define MAXMOVES 20000
 #define MAXPLY (NN + 2)
-#define H 64
 #define NE 26
 #define NIN (2 * NN)
 
@@ -302,12 +303,20 @@ static int isolated_empty(const int8_t *b, int p) {
 /* ------------------------------------------------------------------ */
 /* 價值網路                                                            */
 /* ------------------------------------------------------------------ */
+/* 價值網路：輸入 → h1（ReLU）→ [h2（ReLU）] → sigmoid。h2 = 0 時只有一層隱藏層。
+ * 第一層對棋子輸入是稀疏的，下一手只改變 2~3 顆棋子，所以第一層可增量計算。 */
+#define HMAX 512
 typedef struct {
-    float W1[NIN][H];
-    float b1[H];
-    float WE[NE][H];
-    float W2[H];
-    float b2;
+    int h1, h2;
+    float *W1;  /* NIN × h1 */
+    float *b1;  /* h1 */
+    float *WE;  /* NE × h1 */
+    float *W2;  /* h1 × h2 */
+    float *b2;  /* h2 */
+    float *W3;  /* h2（h2 = 0 時為 h1） */
+    float b3;
+    float *mem;
+    size_t nfloat;
 } Net;
 
 static inline float sigm(float x) { return 1.f / (1.f + expf(-x)); }
@@ -326,82 +335,196 @@ static void pos_extras(const int8_t *b, int X, int e[3]) {
     extras_idx(cx.n, cx.nasym, cy.n, e);
 }
 
-static void net_init(Net *net, Rng *rng) {
-    memset(net, 0, sizeof *net);
-    for (int i = 0; i < NIN; i++)
-        for (int h = 0; h < H; h++) net->W1[i][h] = (float)((runif(rng) * 2 - 1) * 0.05);
-    for (int i = 0; i < NE; i++)
-        for (int h = 0; h < H; h++) net->WE[i][h] = (float)((runif(rng) * 2 - 1) * 0.1);
-    for (int h = 0; h < H; h++) { net->W2[h] = (float)((runif(rng) * 2 - 1) * 0.2); net->b1[h] = 0.05f; }
+static Net *net_alloc(int h1, int h2) {
+    if (h1 < 1 || h1 > HMAX || h2 < 0 || h2 > HMAX) { fprintf(stderr, "網路大小需在 1..%d\n", HMAX); exit(1); }
+    Net *n = calloc(1, sizeof *n);
+    n->h1 = h1; n->h2 = h2;
+    size_t last = h2 ? h2 : h1;
+    n->nfloat = (size_t)NIN * h1 + h1 + (size_t)NE * h1 + (size_t)h1 * h2 + h2 + last;
+    n->mem = calloc(n->nfloat, sizeof(float));
+    float *q = n->mem;
+    n->W1 = q; q += (size_t)NIN * h1;
+    n->b1 = q; q += h1;
+    n->WE = q; q += (size_t)NE * h1;
+    n->W2 = q; q += (size_t)h1 * h2;
+    n->b2 = q; q += h2;
+    n->W3 = q;
+    return n;
+}
+static void net_free(Net *n) { if (n) { free(n->mem); free(n); } }
+static Net *net_clone(const Net *src) {
+    Net *n = net_alloc(src->h1, src->h2);
+    memcpy(n->mem, src->mem, src->nfloat * sizeof(float));
+    n->b3 = src->b3;
+    return n;
+}
+static void net_copy(Net *dst, const Net *src) {
+    memcpy(dst->mem, src->mem, src->nfloat * sizeof(float));
+    dst->b3 = src->b3;
+}
+static float urand(Rng *rng, double a) { return (float)((runif(rng) * 2 - 1) * a); }
+
+static Net *net_new(int h1, int h2, Rng *rng) {
+    Net *n = net_alloc(h1, h2);
+    for (size_t i = 0; i < (size_t)NIN * h1; i++) n->W1[i] = urand(rng, 0.05);
+    for (size_t i = 0; i < (size_t)NE * h1; i++) n->WE[i] = urand(rng, 0.1);
+    for (int h = 0; h < h1; h++) n->b1[h] = 0.05f;
+    if (h2) {
+        double a = sqrt(6.0 / h1) * 0.5;
+        for (size_t i = 0; i < (size_t)h1 * h2; i++) n->W2[i] = urand(rng, a);
+        for (int j = 0; j < h2; j++) { n->b2[j] = 0.05f; n->W3[j] = urand(rng, 0.2); }
+    } else {
+        for (int h = 0; h < h1; h++) n->W3[h] = urand(rng, 0.2);
+    }
+    return n;
 }
 
-static float net_head(const Net *net, const float *acc) {
-    float out = net->b2;
-    for (int h = 0; h < H; h++) out += net->W2[h] * (acc[h] > 0 ? acc[h] : 0);
-    return sigm(out);
+/* 由單層的舊網路擴充成 (h1, h2)，函數值與舊網路完全相同（Net2Net 式加寬＋加深）：
+ * 舊的隱藏單元原樣保留；第二層前 old_h1 個單元以單位矩陣接到舊單元（ReLU 後值不變）；
+ * 新增單元連到輸出的權重為 0，不影響輸出，但會隨訓練長出作用。 */
+static Net *net_expand(const Net *old, int h1, int h2, Rng *rng) {
+    int oh = old->h1;
+    if (old->h2 || h1 < oh || h2 < oh) {
+        fprintf(stderr, "只能從單層網路擴充，且 h1、h2 都要 >= 舊的 h1（%d）\n", oh);
+        exit(1);
+    }
+    Net *n = net_new(h1, h2, rng);
+    for (int i = 0; i < NIN; i++) memcpy(n->W1 + (size_t)i * h1, old->W1 + (size_t)i * oh, oh * sizeof(float));
+    for (int i = 0; i < NE; i++) memcpy(n->WE + (size_t)i * h1, old->WE + (size_t)i * oh, oh * sizeof(float));
+    memcpy(n->b1, old->b1, oh * sizeof(float));
+    for (int h = 0; h < h1; h++)
+        for (int j = 0; j < oh; j++) n->W2[(size_t)h * h2 + j] = (h == j) ? 1.f : 0.f;
+    for (int j = 0; j < h2; j++) {
+        n->b2[j] = j < oh ? 0.f : 0.05f;
+        n->W3[j] = j < oh ? old->W3[j] : 0.f;
+    }
+    n->b3 = old->b3;
+    return n;
 }
 
-/* 回傳 V（X 獲勝機率）。z 若非 NULL 則存隱藏層輸入；act/nact 存啟動的輸入索引 */
-static float net_forward(const Net *net, const int8_t *b, int X, const int e[3], int sym,
+/* 由第一層的 z1 算出 V */
+static float net_head(const Net *n, const float *z1) {
+    float o = n->b3;
+    if (!n->h2) {
+        for (int h = 0; h < n->h1; h++) if (z1[h] > 0) o += n->W3[h] * z1[h];
+        return sigm(o);
+    }
+    int h2 = n->h2;
+    float z2[HMAX];
+    memcpy(z2, n->b2, h2 * sizeof(float));
+    for (int h = 0; h < n->h1; h++) {
+        float a = z1[h];
+        if (a <= 0) continue;
+        const float *w = n->W2 + (size_t)h * h2;
+        for (int j = 0; j < h2; j++) z2[j] += a * w[j];
+    }
+    for (int j = 0; j < h2; j++) if (z2[j] > 0) o += n->W3[j] * z2[j];
+    return sigm(o);
+}
+
+/* 回傳 V（X 獲勝機率）。z 若非 NULL 則存第一層輸入；act/nact 存啟動的輸入索引 */
+static float net_forward(const Net *n, const int8_t *b, int X, const int e[3], int sym,
                          float *z, int *act, int *nact) {
-    float acc[H];
-    memcpy(acc, net->b1, sizeof acc);
+    int h1 = n->h1;
+    float acc[HMAX];
+    memcpy(acc, n->b1, h1 * sizeof(float));
     int na = 0;
     for (int i = 0; i < NN; i++) {
         if (!b[i]) continue;
         int idx = (b[i] == X ? 0 : NN) + SYMMAP[sym][i];
         if (act) act[na++] = idx;
-        const float *w = net->W1[idx];
-        for (int h = 0; h < H; h++) acc[h] += w[h];
+        const float *w = n->W1 + (size_t)idx * h1;
+        for (int h = 0; h < h1; h++) acc[h] += w[h];
     }
     for (int k = 0; k < 3; k++) {
-        const float *w = net->WE[e[k]];
-        for (int h = 0; h < H; h++) acc[h] += w[h];
+        const float *w = n->WE + (size_t)e[k] * h1;
+        for (int h = 0; h < h1; h++) acc[h] += w[h];
     }
-    if (z) memcpy(z, acc, sizeof acc);
+    if (z) memcpy(z, acc, h1 * sizeof(float));
     if (nact) *nact = na;
-    return net_head(net, acc);
+    return net_head(n, acc);
 }
 
-static float net_train(Net *net, const int8_t *b, int X, const int e[3], float target, float lr, int sym) {
-    float z[H], gz[H];
+static float net_train(Net *n, const int8_t *b, int X, const int e[3], float target, float lr, int sym) {
+    int h1 = n->h1, h2 = n->h2;
+    float z1[HMAX], gz1[HMAX];
     int act[NN], na;
-    float v = net_forward(net, b, X, e, sym, z, act, &na);
+    float v = net_forward(n, b, X, e, sym, z1, act, &na);
     float g = v - target; /* 交叉熵對 logit 的梯度 */
-    for (int h = 0; h < H; h++) {
-        gz[h] = z[h] > 0 ? g * net->W2[h] : 0;
-        net->W2[h] -= lr * g * (z[h] > 0 ? z[h] : 0);
+    if (!h2) {
+        for (int h = 0; h < h1; h++) {
+            gz1[h] = z1[h] > 0 ? g * n->W3[h] : 0;
+            if (z1[h] > 0) n->W3[h] -= lr * g * z1[h];
+        }
+    } else {
+        float z2[HMAX], gz2[HMAX];
+        memcpy(z2, n->b2, h2 * sizeof(float));
+        for (int h = 0; h < h1; h++) {
+            float a = z1[h];
+            if (a <= 0) continue;
+            const float *w = n->W2 + (size_t)h * h2;
+            for (int j = 0; j < h2; j++) z2[j] += a * w[j];
+        }
+        for (int j = 0; j < h2; j++) {
+            gz2[j] = z2[j] > 0 ? g * n->W3[j] : 0;
+            if (z2[j] > 0) n->W3[j] -= lr * g * z2[j];
+            n->b2[j] -= lr * gz2[j];
+        }
+        for (int h = 0; h < h1; h++) {
+            float *w = n->W2 + (size_t)h * h2;
+            if (z1[h] <= 0) { gz1[h] = 0; continue; }
+            float sacc = 0, a = z1[h];
+            for (int j = 0; j < h2; j++) { sacc += w[j] * gz2[j]; w[j] -= lr * a * gz2[j]; }
+            gz1[h] = sacc;
+        }
     }
-    net->b2 -= lr * g;
-    for (int h = 0; h < H; h++) net->b1[h] -= lr * gz[h];
+    n->b3 -= lr * g;
+    for (int h = 0; h < h1; h++) n->b1[h] -= lr * gz1[h];
     for (int k = 0; k < na; k++) {
-        float *w = net->W1[act[k]];
-        for (int h = 0; h < H; h++) w[h] -= lr * gz[h];
+        float *w = n->W1 + (size_t)act[k] * h1;
+        for (int h = 0; h < h1; h++) w[h] -= lr * gz1[h];
     }
     for (int k = 0; k < 3; k++) {
-        float *w = net->WE[e[k]];
-        for (int h = 0; h < H; h++) w[h] -= lr * gz[h];
+        float *w = n->WE + (size_t)e[k] * h1;
+        for (int h = 0; h < h1; h++) w[h] -= lr * gz1[h];
     }
     return (v - target) * (v - target);
 }
 
-static const char MAGIC[8] = "SYMGO01";
-static int net_save(const Net *net, const char *path) {
+/* 檔案格式：SYMGO02 + int h1, h2 + 參數 + b3。也能讀舊的 SYMGO01（h1 = 64 的單層網路）。 */
+static const char MAGIC1[8] = "SYMGO01", MAGIC2[8] = "SYMGO02";
+static int net_save(const Net *n, const char *path) {
     char tmp[1024];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
     if (!f) return 0;
-    int ok = fwrite(MAGIC, 8, 1, f) == 1 && fwrite(net, sizeof *net, 1, f) == 1;
+    int32_t hs[2] = {n->h1, n->h2};
+    int ok = fwrite(MAGIC2, 8, 1, f) == 1 && fwrite(hs, sizeof hs, 1, f) == 1 &&
+             fwrite(n->mem, sizeof(float), n->nfloat, f) == n->nfloat && fwrite(&n->b3, sizeof(float), 1, f) == 1;
     fclose(f);
     return ok && rename(tmp, path) == 0;
 }
-static int net_load(Net *net, const char *path) {
+static Net *net_load(const char *path) {
     FILE *f = fopen(path, "rb");
-    if (!f) return 0;
+    if (!f) return NULL;
     char m[8];
-    int ok = fread(m, 8, 1, f) == 1 && memcmp(m, MAGIC, 8) == 0 && fread(net, sizeof *net, 1, f) == 1;
+    Net *n = NULL;
+    if (fread(m, 8, 1, f) == 1) {
+        int32_t hs[2] = {64, 0};
+        int ok = 1;
+        if (!memcmp(m, MAGIC2, 8)) ok = fread(hs, sizeof hs, 1, f) == 1;
+        else if (memcmp(m, MAGIC1, 8)) ok = 0;
+        if (ok) {
+            n = net_alloc(hs[0], hs[1]);
+            /* 舊格式的順序 W1, b1, WE, W2(64), b2 恰好對應新格式的 W1, b1, WE, W3, b3 */
+            if (fread(n->mem, sizeof(float), n->nfloat, f) != n->nfloat || fread(&n->b3, sizeof(float), 1, f) != 1) {
+                net_free(n);
+                n = NULL;
+            }
+        }
+    }
     fclose(f);
-    return ok;
+    return n;
 }
 
 /* ------------------------------------------------------------------ */
@@ -439,13 +562,14 @@ static int score_moves(const int8_t *b, int p, const Agent *ag, Rng *rng, Work *
     if (!nm) return 0;
     int X = 3 - p;
     comp_info(b, X, &cx);
-    float base[H];
+    float base[HMAX];
+    int h1 = ag->type == AG_NET ? ag->net->h1 : 0;
     if (ag->type == AG_NET) {
-        memcpy(base, ag->net->b1, sizeof base);
+        memcpy(base, ag->net->b1, h1 * sizeof(float));
         for (int i = 0; i < NN; i++) {
             if (!b[i]) continue;
-            const float *wv = ag->net->W1[(b[i] == X ? 0 : NN) + i];
-            for (int h = 0; h < H; h++) base[h] += wv[h];
+            const float *wv = ag->net->W1 + (size_t)((b[i] == X ? 0 : NN) + i) * h1;
+            for (int h = 0; h < h1; h++) base[h] += wv[h];
         }
     }
     int8_t bb[NN];
@@ -462,16 +586,16 @@ static int score_moves(const int8_t *b, int p, const Agent *ag, Rng *rng, Work *
         float s;
         if (ag->type == AG_NET) {
             const Net *net = ag->net;
-            float acc[H];
+            float acc[HMAX];
             int e[3];
             extras_idx(xn, xa, m.yn, e);
-            const float *wq = net->W1[NN + m.q];
-            const float *e0 = net->WE[e[0]], *e1 = net->WE[e[1]], *e2 = net->WE[e[2]];
-            for (int h = 0; h < H; h++) acc[h] = base[h] + wq[h] + e0[h] + e1[h] + e2[h];
+            const float *wq = net->W1 + (size_t)(NN + m.q) * h1;
+            const float *e0 = net->WE + (size_t)e[0] * h1, *e1 = net->WE + (size_t)e[1] * h1, *e2 = net->WE + (size_t)e[2] * h1;
+            for (int h = 0; h < h1; h++) acc[h] = base[h] + wq[h] + e0[h] + e1[h] + e2[h];
             if (m.f >= 0) {
                 int off = m.own ? NN : 0;
-                const float *wf = net->W1[off + m.f], *wt = net->W1[off + m.t];
-                for (int h = 0; h < H; h++) acc[h] += wt[h] - wf[h];
+                const float *wf = net->W1 + (size_t)(off + m.f) * h1, *wt = net->W1 + (size_t)(off + m.t) * h1;
+                for (int h = 0; h < h1; h++) acc[h] += wt[h] - wf[h];
             }
             s = 1.f - net_head(net, acc);
         } else if (ag->type == AG_HEUR) {
@@ -685,19 +809,27 @@ static double run_eval(Agent a, Agent b, int games, int threads, uint64_t seed, 
 /* ------------------------------------------------------------------ */
 typedef struct {
     const char *model, *vs, *out, *record;
-    int tsearch, bk2, rounds, games, threads, evalgames, fresh, eval_every, k2;
+    int h1, h2; const char *init_from; int tsearch, bk2, rounds, games, threads, evalgames, fresh, eval_every, k2;
     double lr, lambda, eps;
 } Opts;
 
 static int cmd_train(Opts *o) {
     Rng rng = {(uint64_t)time(NULL) | 1};
-    Net *net = malloc(sizeof *net);
-    if (o->fresh || !net_load(net, o->model)) {
-        printf("建立新模型 %s\n", o->model);
-        net_init(net, &rng);
+    Net *net = NULL;
+    if (o->init_from) {
+        Net *old = net_load(o->init_from);
+        if (!old) { fprintf(stderr, "無法讀取模型 %s\n", o->init_from); return 1; }
+        if (old->h1 == o->h1 && old->h2 == o->h2) net = net_clone(old);
+        else net = net_expand(old, o->h1, o->h2, &rng);
+        printf("由 %s（h1=%d h2=%d）擴充為 h1=%d h2=%d，存到 %s\n", o->init_from, old->h1, old->h2, net->h1, net->h2, o->model);
+        net_free(old);
+    } else if (!o->fresh && (net = net_load(o->model))) {
+        printf("從 %s 繼續訓練（h1=%d h2=%d）\n", o->model, net->h1, net->h2);
     } else {
-        printf("從 %s 繼續訓練\n", o->model);
+        net = net_new(o->h1, o->h2, &rng);
+        printf("建立新模型 %s（h1=%d h2=%d）\n", o->model, net->h1, net->h2);
     }
+    net_save(net, o->model);
     int T = o->threads;
     size_t cap = (size_t)o->games * MAXPLY;
     Pos *traj = malloc(cap * sizeof *traj);
@@ -709,8 +841,7 @@ static int cmd_train(Opts *o) {
     Agent heur = {AG_HEUR, NULL, 0, 1 << 30}, rnd = {AG_RANDOM, NULL, 0, 0};
     double t0 = now_sec();
     long total_games = 0;
-    Net *prev = malloc(sizeof *prev); /* 上一個評估點的模型 */
-    memcpy(prev, net, sizeof *net);
+    Net *prev = net_clone(net); /* 上一個評估點的模型 */
 
     for (int round = 1; round <= o->rounds; round++) {
         double prog = (double)(round - 1) / (o->rounds > 1 ? o->rounds - 1 : 1);
@@ -780,7 +911,7 @@ static int cmd_train(Opts *o) {
             double wh = run_eval(me, heur, o->evalgames, T, rnext(&rng), &l2);
             Agent pv = {AG_NET, prev, 0, 1 << 30, o->k2};
             double wp = run_eval(me, pv, o->evalgames, T, rnext(&rng), NULL);
-            memcpy(prev, net, sizeof *net);
+            net_copy(prev, net);
             printf("  ── 評估：對隨機 %5.1f%%（平均 %.0f 手），對啟發式 %5.1f%%（平均 %.0f 手），對上個評估點 %5.1f%%\n",
                    100 * wr, l1, 100 * wh, l2, 100 * wp);
             char ck[1024];
@@ -789,25 +920,25 @@ static int cmd_train(Opts *o) {
             fflush(stdout);
         }
     }
-    free(traj); free(lens); free(winners); free(target); free(order); free(jobs); free(th); free(net); free(prev);
+    free(traj); free(lens); free(winners); free(target); free(order); free(jobs); free(th); net_free(net); net_free(prev);
     return 0;
 }
 
 static int cmd_eval(Opts *o) {
-    Net *a = malloc(sizeof *a), *b = malloc(sizeof *b);
-    if (!net_load(a, o->model)) { fprintf(stderr, "無法讀取模型 %s\n", o->model); return 1; }
+    Net *a = net_load(o->model), *b = NULL;
+    if (!a) { fprintf(stderr, "無法讀取模型 %s\n", o->model); return 1; }
     Agent A = {AG_NET, a, 0, 1 << 30, o->k2}, B;
     if (!strcmp(o->vs, "random")) B = (Agent){AG_RANDOM, NULL, 0, 0};
     else if (!strcmp(o->vs, "heur")) B = (Agent){AG_HEUR, NULL, 0, 1 << 30};
     else {
-        if (!net_load(b, o->vs)) { fprintf(stderr, "無法讀取模型 %s\n", o->vs); return 1; }
+        if (!(b = net_load(o->vs))) { fprintf(stderr, "無法讀取模型 %s\n", o->vs); return 1; }
         B = (Agent){AG_NET, b, 0, 1 << 30, o->bk2};
     }
     double len, t0 = now_sec();
     double wr = run_eval(A, B, o->evalgames, o->threads, (uint64_t)time(NULL), &len);
     printf("%s 對 %s：%d 局，勝率 %.1f%%，平均 %.1f 手，%.1fs\n", o->model, o->vs, o->evalgames, 100 * wr, len,
            now_sec() - t0);
-    free(a); free(b);
+    net_free(a); net_free(b);
     return 0;
 }
 
@@ -868,8 +999,8 @@ static void show_suggestions(const int8_t *b, int p, const Agent *ag, Rng *rng, 
 }
 
 static int cmd_analyze(Opts *o) {
-    Net *net = malloc(sizeof *net);
-    if (!net_load(net, o->model)) { fprintf(stderr, "無法讀取模型 %s\n", o->model); return 1; }
+    Net *net = net_load(o->model);
+    if (!net) { fprintf(stderr, "無法讀取模型 %s\n", o->model); return 1; }
     FILE *f = fopen(o->record, "r");
     if (!f) { fprintf(stderr, "無法開啟 %s\n", o->record); return 1; }
     Agent ag = {AG_NET, net, 0, 1 << 30, o->k2};
@@ -911,41 +1042,44 @@ static int cmd_analyze(Opts *o) {
     fclose(f);
     printf("\n目前輪到%s方：\n", p == 1 ? "黑" : "白");
     show_suggestions(b, p, &ag, &rng, w);
-    work_free(w); free(net);
+    work_free(w); net_free(net);
     return 0;
 }
 
 static int cmd_export(Opts *o) {
-    Net *net = malloc(sizeof *net);
-    if (!net_load(net, o->model)) { fprintf(stderr, "無法讀取模型 %s\n", o->model); return 1; }
+    Net *net = net_load(o->model);
+    if (!net) { fprintf(stderr, "無法讀取模型 %s\n", o->model); return 1; }
     FILE *f = fopen(o->out, "w");
     if (!f) { fprintf(stderr, "無法寫入 %s\n", o->out); return 1; }
     size_t ol = strlen(o->out);
     int js = ol > 3 && !strcmp(o->out + ol - 3, ".js"); /* .js：包成 window.SYMGO_MODEL 供 file:// 網頁載入 */
     if (js) fprintf(f, "window.SYMGO_MODEL = ");
-    fprintf(f, "{\"N\":%d,\"H\":%d,\"NE\":%d,\n\"W1\":[", N, H, NE);
-    for (int i = 0; i < NIN; i++) for (int h = 0; h < H; h++) fprintf(f, "%s%.5g", i || h ? "," : "", net->W1[i][h]);
-    fprintf(f, "],\n\"b1\":[");
-    for (int h = 0; h < H; h++) fprintf(f, "%s%.5g", h ? "," : "", net->b1[h]);
-    fprintf(f, "],\n\"WE\":[");
-    for (int i = 0; i < NE; i++) for (int h = 0; h < H; h++) fprintf(f, "%s%.5g", i || h ? "," : "", net->WE[i][h]);
-    fprintf(f, "],\n\"W2\":[");
-    for (int h = 0; h < H; h++) fprintf(f, "%s%.5g", h ? "," : "", net->W2[h]);
-    fprintf(f, "],\n\"b2\":%.5g}%s\n", net->b2, js ? ";" : "");
+    int h1 = net->h1, h2 = net->h2;
+    fprintf(f, "{\"N\":%d,\"H1\":%d,\"H2\":%d,\"NE\":%d", N, h1, h2, NE);
+    const struct { const char *name; const float *v; size_t n; } arr[] = {
+        {"W1", net->W1, (size_t)NIN * h1}, {"b1", net->b1, (size_t)h1}, {"WE", net->WE, (size_t)NE * h1},
+        {"W2", net->W2, (size_t)h1 * h2},  {"b2", net->b2, (size_t)h2}, {"W3", net->W3, (size_t)(h2 ? h2 : h1)},
+    };
+    for (size_t k = 0; k < sizeof arr / sizeof arr[0]; k++) {
+        fprintf(f, ",\n\"%s\":[", arr[k].name);
+        for (size_t i = 0; i < arr[k].n; i++) fprintf(f, "%s%.5g", i ? "," : "", arr[k].v[i]);
+        fprintf(f, "]");
+    }
+    fprintf(f, ",\n\"b3\":%.5g}%s\n", net->b3, js ? ";" : "");
     fclose(f);
-    printf("已輸出 %s\n", o->out);
-    free(net);
+    printf("已輸出 %s（h1=%d h2=%d）\n", o->out, h1, h2);
+    net_free(net);
     return 0;
 }
 
 static int cmd_bench(Opts *o) {
     Rng rng = {42};
-    Net *net = malloc(sizeof *net);
-    net_init(net, &rng);
+    Net *net = net_new(o->h1, o->h2, &rng);
+    printf("網路 h1=%d h2=%d，第二層搜尋 k2=%d\n", o->h1, o->h2, o->k2);
     Work *w = work_new();
-    Agent rnd = {AG_RANDOM, NULL, 0, 0}, nt = {AG_NET, net, 0, 1 << 30}, nt24 = {AG_NET, net, 0, 24};
+    Agent rnd = {AG_RANDOM, NULL, 0, 0}, nt = {AG_NET, net, 0, 1 << 30, o->k2}, nt24 = {AG_NET, net, 0, 24, o->k2};
     const Agent *ags[3] = {&rnd, &nt24, &nt};
-    const char *names[3] = {"隨機", "網路(一步殺預算24)", "網路(完整一步殺)"};
+    const char *names[3] = {"隨機", "網路(訓練設定)", "網路(完整一步殺)"};
     for (int k = 0; k < 3; k++) {
         double t0 = now_sec();
         int plies = 0, games = k == 0 ? 20 : 4;
@@ -958,8 +1092,7 @@ static int cmd_bench(Opts *o) {
         printf("%-20s %d 局，平均 %.1f 手，每手 %.2f ms，每局 %.2f s（單執行緒）\n", names[k], games,
                (double)plies / games, 1000 * dt / plies, dt / games);
     }
-    (void)o;
-    work_free(w); free(net);
+    work_free(w); net_free(net);
     return 0;
 }
 
@@ -968,7 +1101,7 @@ int main(int argc, char **argv) {
     long nproc = sysconf(_SC_NPROCESSORS_ONLN);
     Opts o = {.model = "model.bin", .vs = "heur", .out = "model.json", .record = NULL,
               .rounds = 300, .games = 2 * (int)(nproc > 0 ? nproc : 4), .threads = (int)(nproc > 0 ? nproc : 4),
-              .evalgames = 100, .fresh = 0, .eval_every = 10, .lr = 0.01, .lambda = 0.7, .eps = 0.1, .k2 = 8, .bk2 = -1, .tsearch = 1};
+              .evalgames = 100, .fresh = 0, .eval_every = 10, .lr = 0.01, .lambda = 0.7, .eps = 0.1, .k2 = 8, .bk2 = -1, .tsearch = 1, .h1 = 64, .h2 = 0, .init_from = NULL};
     if (argc < 2) {
         fprintf(stderr, "用法：%s train|eval|analyze|export|bench [選項]（說明見原始碼開頭）\n", argv[0]);
         return 1;
@@ -996,6 +1129,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--eval-every")) o.eval_every = atoi(NEXT);
         else if (!strcmp(a, "--fresh")) o.fresh = 1;
         else if (!strcmp(a, "--k2")) o.k2 = atoi(NEXT);
+        else if (!strcmp(a, "--h1")) o.h1 = atoi(NEXT);
+        else if (!strcmp(a, "--h2")) o.h2 = atoi(NEXT);
+        else if (!strcmp(a, "--init-from")) o.init_from = NEXT;
         else if (!strcmp(a, "--vs-k2")) o.bk2 = atoi(NEXT);
         else if (a[0] != '-') o.record = a;
         else { fprintf(stderr, "未知選項 %s\n", a); return 1; }
