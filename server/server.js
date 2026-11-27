@@ -363,21 +363,35 @@ function adminList(res) {
 }
 
 // ---------------- 管理：把對局歸屬到帳號 ----------------
-// GET /api/admin/find?name=Brian       依對局中的名字找對局
-function adminFind(res, name) {
-  const q = name.trim().toLowerCase();
-  if (!q) return send(res, 400, { error: '請提供 name' });
+// GET /api/admin/find?name=&mode=&date=&limit=   找對局（條件都可省略，省略時列出最近的對局）
+//   name：連線對局中的玩家名字（本機對局沒有名字）
+//   mode：pvp（本機雙人）、ai-white / ai-black（本機對電腦）、online、online-ai
+//   date：YYYY-MM-DD（以 TZ 環境變數的時區計，預設台灣時間），符合建立或最後更新的日期
+const TZ = process.env.TZ || 'Asia/Taipei';
+const localDate = (iso) => new Date(iso).toLocaleDateString('sv-SE', { timeZone: TZ }); // YYYY-MM-DD
+const localTime = (iso) => new Date(iso).toLocaleString('sv-SE', { timeZone: TZ }).slice(0, 16);
+function adminFind(res, url) {
+  const q = (url.searchParams.get('name') || '').trim().toLowerCase();
+  const mode = url.searchParams.get('mode') || '';
+  const date = url.searchParams.get('date') || '';
+  const limit = Math.min(500, +url.searchParams.get('limit') || 30);
   const out = [];
   for (const f of fs.readdirSync(GAMES_DIR)) {
     if (!f.endsWith('.json')) continue;
     const g = readGame(f.slice(0, -5));
-    if (!g || !g.players) continue;
-    if (!Object.values(g.players).some((n) => n && n.toLowerCase().includes(q))) continue;
-    out.push({ id: g.id, mode: g.mode, players: g.players, users: g.users || null, updatedAt: g.updatedAt,
-      moves: g.moves.length, finished: g.finished, winner: g.winner, endReason: g.endReason, rated: g.rated || null });
+    if (!g) continue;
+    if (q && !(g.players && Object.values(g.players).some((n) => n && n.toLowerCase().includes(q)))) continue;
+    if (mode && g.mode !== mode) continue;
+    if (date && localDate(g.createdAt) !== date && localDate(g.updatedAt) !== date) continue;
+    out.push({
+      id: g.id, mode: g.mode, created: localTime(g.createdAt), updated: localTime(g.updatedAt),
+      players: g.players || null, users: g.users || null, owner: g.owner || null,
+      moves: g.moves.length, maxMoves: g.maxMoves, finished: g.finished, winner: g.winner, endReason: g.endReason,
+      first: (g.record || '').split('\n').slice(0, 4).join(' | '),
+    });
   }
-  out.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
-  send(res, 200, out);
+  out.sort((a, b) => (a.updated < b.updated ? 1 : -1));
+  send(res, 200, out.slice(0, limit));
 }
 
 // POST /api/admin/link {game, user, player | color, score}
@@ -396,6 +410,7 @@ async function adminLink(req, res) {
     if (hits.length !== 1) return send(res, 400, { error: `對局中${hits.length ? '兩方' : '沒有一方'}叫 ${b.player}，請改用 color 指定` });
     color = hits[0];
   }
+  if (!color && b.player && !g.players) return send(res, 400, { error: '這局是本機對局，沒有記錄名字，請改用 color（黑／白）指定' });
   if (!color) return send(res, 400, { error: '請提供 player（名字）或 color（黑／白）' });
   const other = color === '黑' ? '白' : '黑';
   const users = { ...(g.users || {}) };
@@ -434,7 +449,13 @@ async function adminLink(req, res) {
 // ---------------- 帳號、電腦棋手、連線對戰 ----------------
 const accounts = require('./accounts.js')({ DATA, writeAtomic });
 const engine = require('./engine.js');
-const rooms = require('./rooms.js')({ G, send, readBody, replay, storeGame, patchGame, NAME, accounts, engine });
+const rooms = require('./rooms.js')({ G, send, readBody, replay, storeGame, patchGame, readGame, NAME, accounts, engine,
+  roomsFile: path.join(DATA, 'rooms.json'), writeAtomic, fs });
+
+// 關閉（systemctl restart、Ctrl-C）前把房間寫入硬碟
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+  process.on(sig, () => { rooms.saveNow(); process.exit(0); });
+}
 
 // ---------------- 路由 ----------------
 const server = http.createServer(async (req, res) => {
@@ -471,7 +492,7 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/api/admin/')) {
       if (!isAdmin(req, url)) return send(res, 403, { error: '需要管理密碼' });
       if (p === '/api/admin/games') return adminList(res);
-      if (p === '/api/admin/find') return adminFind(res, url.searchParams.get('name') || '');
+      if (p === '/api/admin/find') return adminFind(res, url);
       if (p === '/api/admin/link' && req.method === 'POST') return await adminLink(req, res);
       const m = p.match(/^\/api\/admin\/games\/([A-Za-z0-9_-]{8,64})\.(txt|json)$/);
       if (m) {

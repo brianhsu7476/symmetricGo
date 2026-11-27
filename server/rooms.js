@@ -1,4 +1,6 @@
-// 連線對戰 / 對電腦計分局 / 觀戰。房間存在記憶體中（伺服器重啟後房間消失，但每一手都已存檔）。
+// 連線對戰 / 對電腦計分局 / 觀戰。
+// 房間存在記憶體中，並隨時寫入 DATA_DIR/rooms.json；伺服器重啟後會還原所有房間（含已結束的），
+// 棋手的連線會自動重新接上、座位不變。限時對局在伺服器停機期間不扣時間。
 // 即時更新用 Server-Sent Events（GET /api/rooms/<代碼>/events），動作用 POST。
 //
 // API（以 Authorization: Bearer <登入憑證> 識別帳號；未登入也能下，但不計分）：
@@ -27,8 +29,34 @@ const SCORE = {
 };
 const LEVEL_NAME = { 0: '快速', 8: '標準', 24: '強' };
 
-module.exports = function createRooms({ G, send, readBody, replay, storeGame, patchGame, NAME, accounts, engine }) {
+module.exports = function createRooms({ G, send, readBody, replay, storeGame, patchGame, readGame, NAME, accounts, engine,
+  roomsFile, writeAtomic, fs }) {
   const rooms = new Map();
+
+  // ---------- 保存與還原房間 ----------
+  const KEEP = ['code', 'gameNo', 'gameId', 'kind', 'level', 'options', 'moves', 'result', 'undoReq', 'scores', 'scoresNote',
+    'clock', 'createdAt', 'updatedAt'];
+  function serialize(room) {
+    const o = {};
+    for (const k of KEEP) o[k] = room[k];
+    o.seats = {};
+    for (const s of [1, 2]) {
+      const x = room.seats[s];
+      o.seats[s] = x ? { token: x.token, name: x.name, userId: x.userId || null, ai: !!x.ai } : null;
+    }
+    if (o.clock && o.clock.turnStart !== null && !room.result) {
+      // 存「此刻的剩餘時間」，還原時從那時重新開始計
+      const t = room.moves.length % 2 === 0 ? 1 : 2;
+      o.clock = { remain: { ...o.clock.remain, [t]: o.clock.remain[t] - (Date.now() - o.clock.turnStart) }, turnStart: 0 };
+    }
+    return o;
+  }
+  let persistTimer = null;
+  function saveNow() {
+    if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+    try { writeAtomic(roomsFile, JSON.stringify([...rooms.values()].map(serialize))); } catch (e) { console.error('保存房間失敗', e); }
+  }
+  const persist = () => { if (!persistTimer) persistTimer = setTimeout(saveNow, 500); };
   const MAX_ROOMS = 500;
   const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // 去掉容易混淆的 I O L 0 1
 
@@ -134,6 +162,7 @@ module.exports = function createRooms({ G, send, readBody, replay, storeGame, pa
   // you = 這個連線所坐的座位（0 = 觀戰），交換顏色後也會跟著更新
   function broadcast(room) {
     room.updatedAt = Date.now();
+    persist();
     const base = publicState(room);
     for (const c of room.clients) c.res.write(`event: state\ndata: ${JSON.stringify({ ...base, you: c.seat })}\n\n`);
   }
@@ -275,6 +304,7 @@ module.exports = function createRooms({ G, send, readBody, replay, storeGame, pa
       if (room.clients.size === 0 && (idle > 2 * 3600e3 || (room.moves.length === 0 && idle > 30 * 60e3))) {
         if (room.timer) clearTimeout(room.timer);
         rooms.delete(code);
+        persist();
       }
     }
   }, 5 * 60e3).unref();
@@ -451,6 +481,30 @@ module.exports = function createRooms({ G, send, readBody, replay, storeGame, pa
     return ({ join, move, undo, 'undo-reply': undoReply, resign, rematch })[action](req, res, room);
   }
 
-  return { handle };
+  // 啟動時還原上次的房間
+  function restore() {
+    let list = [];
+    try { list = JSON.parse(fs.readFileSync(roomsFile, 'utf8')); } catch { return; }
+    for (const o of list) {
+      const room = { ...o, clients: new Set(), timer: null, seats: { 1: null, 2: null } };
+      for (const s of [1, 2]) if (o.seats[s]) room.seats[s] = { ...o.seats[s], conns: 0 };
+      if (room.clock && room.clock.turnStart !== null) room.clock.turnStart = room.result ? null : Date.now();
+      room.updatedAt = Date.now(); // 給棋手時間重新連上
+      rooms.set(room.code, room);
+    }
+    for (const room of rooms.values()) {
+      if (room.result && !room.scores) {
+        // 結束後還沒算完分就重啟了：確認沒算過才補算，避免重複加分
+        const g = readGame(room.gameId);
+        if (!(g && g.rated)) score(room);
+      }
+      startClock(room);
+      maybeAiMove(room);
+    }
+    console.log(`已還原 ${rooms.size} 個房間`);
+  }
+  restore();
+
+  return { handle, saveNow, count: () => rooms.size };
 };
 module.exports.SCORE = SCORE;
