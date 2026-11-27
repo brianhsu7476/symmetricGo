@@ -181,34 +181,54 @@ async function postGame(req, res) {
   let rep;
   try { rep = replay(moves); } catch (e) { return send(res, 400, { error: e.message }); }
 
-  const now = new Date().toISOString();
   const file = path.join(GAMES_DIR, `${id}.json`);
   let prev = null;
   try { prev = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* 新的一局 */ }
   if (prev && prev.player && prev.player !== player) return send(res, 409, { error: 'id 已被使用' });
+  const rec = storeGame({
+    id, player, nickname: str(body.nickname, 40), mode: str(body.mode, 20),
+    level: Number.isInteger(body.level) ? body.level : null, model: str(body.model, 64), moves,
+  }, rep, prev);
+  send(res, 200, { ok: true, finished: rec.finished, winner: rec.winner });
+}
 
+// 寫入一局（rep 為 replay(moves) 的結果）。info.resign = 認輸方（1 黑 2 白）時記為認輸。
+function storeGame(info, rep, prev) {
+  const { id, moves } = info;
+  if (prev === undefined) {
+    try { prev = JSON.parse(fs.readFileSync(path.join(GAMES_DIR, `${id}.json`), 'utf8')); } catch { prev = null; }
+  }
+  let text = rep.text, finished = rep.finished, winner = rep.winner;
+  if (!finished && info.resign) {
+    finished = true;
+    winner = NAME[G.other(info.resign)];
+    text += `# 結果：${winner}勝（${NAME[info.resign]}方認輸）\n`;
+  }
+  const now = new Date().toISOString();
   const rec = {
     id,
-    player: player || (prev && prev.player) || null,
-    nickname: str(body.nickname, 40) || (prev && prev.nickname) || null,
-    mode: str(body.mode, 20),
-    level: Number.isInteger(body.level) ? body.level : null,
-    model: str(body.model, 64),
+    player: info.player || (prev && prev.player) || null,
+    nickname: info.nickname || (prev && prev.nickname) || null,
+    players: info.players || (prev && prev.players) || undefined, // 連線對局：{ 黑: 暱稱, 白: 暱稱 }
+    mode: info.mode || '',
+    level: info.level ?? null,
+    model: info.model || '',
     createdAt: (prev && prev.createdAt) || now,
     updatedAt: now,
     uploads: ((prev && prev.uploads) || 0) + 1,
     maxMoves: Math.max(moves.length, (prev && prev.maxMoves) || 0), // 曾經下到的最多手數（悔棋前）
-    finished: rep.finished,
-    winner: rep.winner,
+    finished,
+    winner,
+    resigned: info.resign ? NAME[info.resign] : undefined,
     moves,
-    record: rep.text,
+    record: text,
   };
-  writeAtomic(file, JSON.stringify(rec, null, 1));
-  writeAtomic(path.join(GAMES_DIR, `${id}.txt`), rep.text);
+  writeAtomic(path.join(GAMES_DIR, `${id}.json`), JSON.stringify(rec, null, 1));
+  writeAtomic(path.join(GAMES_DIR, `${id}.txt`), text);
   fs.appendFileSync(path.join(LOG_DIR, `${now.slice(0, 10)}.jsonl`),
-    JSON.stringify({ t: now, id, player: rec.player, mode: rec.mode, level: rec.level, model: rec.model,
-      n: moves.length, finished: rep.finished, winner: rep.winner, moves }) + '\n');
-  send(res, 200, { ok: true, finished: rep.finished, winner: rep.winner });
+    JSON.stringify({ t: now, id, player: rec.player, players: rec.players, mode: rec.mode, level: rec.level,
+      model: rec.model, n: moves.length, finished, winner, resigned: rec.resigned, moves }) + '\n');
+  return rec;
 }
 
 function isAdmin(req, url) {
@@ -234,24 +254,31 @@ function adminList(res) {
   send(res, 200, out);
 }
 
+// ---------------- 連線對戰 ----------------
+const rooms = require('./rooms.js')({ G, send, readBody, replay, storeGame, NAME });
+
 // ---------------- 路由 ----------------
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://x');
     const p = url.pathname;
-    // 跨網域（GitHub Pages）上傳：只允許 ALLOWED_ORIGINS 裡的來源
+    // 跨網域（GitHub Pages）存取：只允許 ALLOWED_ORIGINS 裡的來源
     const origin = req.headers.origin;
-    if (p === '/api/games' && origin && ALLOWED_ORIGINS.has(origin)) {
+    if (p.startsWith('/api/') && !p.startsWith('/api/admin/') && origin && ALLOWED_ORIGINS.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       if (req.method === 'OPTIONS') {
-        res.writeHead(204, { 'Access-Control-Allow-Methods': 'POST', 'Access-Control-Allow-Headers': 'Content-Type',
+        res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Content-Type',
           'Access-Control-Max-Age': '86400' });
         return res.end();
       }
     }
     if (p === '/api/health') res.setHeader('Access-Control-Allow-Origin', '*');
     if (p === '/api/games' && req.method === 'POST') return await postGame(req, res);
+    if (p === '/api/rooms' || p.startsWith('/api/rooms/')) {
+      if (req.method === 'POST' && rateLimited(clientIp(req))) return send(res, 429, { error: '太多請求，請稍後再試' });
+      return await rooms.handle(req, res, p, url);
+    }
     if (p === '/api/health') return send(res, 200, { ok: true });
     if (p.startsWith('/api/admin/')) {
       if (!isAdmin(req, url)) return send(res, 403, { error: '需要管理密碼' });
