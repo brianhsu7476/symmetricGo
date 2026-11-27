@@ -183,7 +183,8 @@
     <div class="hist" id="hist"></div>
     <div class="legend">
       綠點：拉動後合法的落點（數字為步數）；紅點：會違反規則 4；黃點「?」：多顆棋子可拉到同一格，需先點選棋子。<br>
-      橘色圈：可被拉的棋子，點它可只顯示它的落點。×：該格無任何合法下法。
+      橘色圈：可被拉的棋子，點它可只顯示它的落點。×：該格無任何合法下法。<br>
+      棋譜中 🤖：電腦下的；💡：照「提示」下的。
     </div>
     <div class="legend" id="saveNote" hidden>
       本站會保存所有對局紀錄（棋步、對手設定與一個匿名玩家代號，不含姓名或 IP），用來研究與訓練電腦。
@@ -455,12 +456,13 @@
   }
 
   // 由目前局面下一手後的新局面（不改動任何全域狀態）
-  function nextState(st, r, c, o) {
+  // by：誰下的這手 —— { by: 'h' 人 | 'hint' 人照提示下 | 'ai' 電腦, k2: 電腦強度 }
+  function nextState(st, r, c, o, by) {
     return {
       board: G.applyMove(st.board, r, c, st.turn, o), turn: G.other(st.turn),
       last: { r, c, pull: o.pull },
       moves: st.moves.concat(moveDesc(st.turn, { r, c, pull: o.pull })),
-      path: st.path.concat({ r, c, pull: o.pull ? { from: o.pull.from, to: o.pull.to } : null }),
+      path: st.path.concat({ r, c, pull: o.pull ? { from: o.pull.from, to: o.pull.to } : null, ...(by || { by: 'h' }) }),
     };
   }
 
@@ -488,7 +490,7 @@
         return;
       }
       const note = res.win ? '（一步殺）' : `（電腦估計自己勝率 ${(res.value * 100).toFixed(0)}%）`;
-      commitMove(o.r, o.c, o, note);
+      commitMove(o.r, o.c, o, note, { by: 'ai', k2: +$('optLevel').value });
     }, $('optMode').value === 'ai-both' ? 400 : 60);
   }
 
@@ -554,15 +556,20 @@
     render();
   }
 
+  let lastHint = null; // { ply, move }：最近一次「提示」建議的著法
   function commit(o) {
     if (!o.ok) { setMsg(`不合法：${o.reason}。`, 'err'); return; }
-    commitMove(pending.r, pending.c, o);
+    const ply = state.path.length;
+    const played = { r: pending.r, c: pending.c, pull: o.pull };
+    const usedHint = lastHint && lastHint.ply === ply && sameMove(lastHint.move, played);
+    commitMove(pending.r, pending.c, o, undefined, { by: usedHint ? 'hint' : 'h' });
   }
 
-  function commitMove(r, c, o, note) {
+  function commitMove(r, c, o, note, by) {
     const ply = state.path.length;
     history.push(state);
-    state = nextState(state, r, c, o);
+    state = nextState(state, r, c, o, by);
+    lastHint = null;
     if (note) {
       setMsg(`${state.moves[ply]}${note}`);
       startTurn.keepMsg = true;
@@ -911,7 +918,9 @@
     $('viewBtns').hidden = !viewing();
     const hist = $('hist');
     hist.innerHTML = '';
-    const histRows = [{ k: 0, text: '0. 開局' }].concat(state.moves.map((m, i) => ({ k: i + 1, text: `${i + 1}. ${m}` })));
+    const BY = { ai: '　🤖', hint: '　💡' }; // 電腦下的／照提示下的
+    const histRows = [{ k: 0, text: '0. 開局' }].concat(state.moves.map((m, i) =>
+      ({ k: i + 1, text: `${i + 1}. ${m}${BY[state.path[i].by] || ''}` })));
     if (!n) histRows.push({ k: null, text: '尚無棋步' });
     for (const row of histRows) {
       const d = document.createElement('div');
@@ -986,6 +995,7 @@
     if (!res.move) return;
     const o = AI.toOption(res.move);
     pending = null;
+    lastHint = { ply: state.path.length, move: o };
     clickCell(o.r, o.c);
     if (o.pull) pending.src = idx(o.pull.from.r, o.pull.from.c);
     setMsg(`提示：${moveDesc(p, o)}${res.win ? '（一步殺！）' : `（估計勝率 ${(res.value * 100).toFixed(0)}%）`}`);
@@ -1068,7 +1078,7 @@
     for (let i = state.path.length; i < moves.length; i++) {
       const m = moves[i];
       history.push(state);
-      state = nextState(state, m.r, m.c, { pull: m.pull });
+      state = nextState(state, m.r, m.c, { pull: m.pull }, m.by ? { by: m.by, ...(m.k2 != null ? { k2: m.k2 } : {}) } : { by: 'h' });
     }
     pending = null;
     if (view !== null && view >= state.moves.length) view = null;

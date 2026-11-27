@@ -141,6 +141,33 @@ const ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const isInt = (x, lo, hi) => Number.isInteger(x) && x >= lo && x <= hi;
 const isPos = (p) => p && isInt(p.r, 0, G.N - 1) && isInt(p.c, 0, G.N - 1);
 
+// 每一手是誰下的：h = 人、hint = 人照電腦提示下、ai = 電腦（k2 = 電腦強度）；舊版網頁沒有這個欄位
+const BY_LABEL = { h: '人', hint: '人・照提示', ai: '電腦' };
+
+// 只保留需要的欄位，避免存入任意資料
+function cleanMoves(moves) {
+  const pos = (p) => ({ r: p.r, c: p.c });
+  return moves.map((m) => {
+    if (!m || typeof m !== 'object') return m;
+    const out = { r: m.r, c: m.c, pull: m.pull ? { from: pos(m.pull.from || {}), to: pos(m.pull.to || {}) } : null };
+    if (BY_LABEL[m.by]) out.by = m.by;
+    if (m.by === 'ai' && isInt(m.k2, 0, 64)) out.k2 = m.k2;
+    return out;
+  });
+}
+
+// 雙方各是誰在下：'人' | '電腦' | '人+電腦' | '未知'
+function sides(moves) {
+  const res = {};
+  for (const [color, start] of [['黑', 0], ['白', 1]]) {
+    const set = new Set();
+    for (let i = start; i < moves.length; i += 2) set.add(moves[i].by === 'ai' ? '電腦' : moves[i].by ? '人' : '未知');
+    set.delete(set.size > 1 ? '未知' : '');
+    res[color] = set.size === 0 ? null : [...set].sort().join('+');
+  }
+  return res;
+}
+
 // 用規則重放棋步；不合法則丟出錯誤。回傳棋譜文字與勝負。
 function replay(moves) {
   let b = G.newBoard(), p = G.BLACK;
@@ -155,6 +182,7 @@ function replay(moves) {
     if (!o) throw new Error(`第 ${i + 1} 手不合法`);
     let line = `${i + 1}. ${NAME[p]} ${coord(m.r, m.c)}`;
     if (o.pull) line += `，拉 ${coord(o.pull.from.r, o.pull.from.c)}→${coord(o.pull.to.r, o.pull.to.c)}`;
+    if (m.by) line += `〔${BY_LABEL[m.by]}${m.by === 'ai' && m.k2 != null ? ` k2=${m.k2}` : ''}〕`;
     lines.push(line);
     b = G.applyMove(b, m.r, m.c, p, o);
     p = G.other(p);
@@ -174,10 +202,12 @@ async function postGame(req, res) {
   try { body = JSON.parse(await readBody(req, 64 * 1024)); } catch (e) {
     return send(res, e.code || 400, { error: e.code ? e.message : 'JSON 格式錯誤' });
   }
-  const { id, player, moves } = body || {};
+  const { id, player } = body || {};
+  let { moves } = body || {};
   if (!ID_RE.test(id || '')) return send(res, 400, { error: 'id 格式錯誤' });
   if (player && !ID_RE.test(player)) return send(res, 400, { error: 'player 格式錯誤' });
   if (!Array.isArray(moves) || moves.length > G.N * G.N + 5) return send(res, 400, { error: 'moves 格式錯誤' });
+  moves = cleanMoves(moves);
   let rep;
   try { rep = replay(moves); } catch (e) { return send(res, 400, { error: e.message }); }
 
@@ -210,6 +240,7 @@ function storeGame(info, rep, prev) {
     player: info.player || (prev && prev.player) || null,
     nickname: info.nickname || (prev && prev.nickname) || null,
     players: info.players || (prev && prev.players) || undefined, // 連線對局：{ 黑: 暱稱, 白: 暱稱 }
+    sides: sides(moves), // { 黑: '人' | '電腦' | '人+電腦', 白: … }
     mode: info.mode || '',
     level: info.level ?? null,
     model: info.model || '',
@@ -227,7 +258,7 @@ function storeGame(info, rep, prev) {
   writeAtomic(path.join(GAMES_DIR, `${id}.txt`), text);
   fs.appendFileSync(path.join(LOG_DIR, `${now.slice(0, 10)}.jsonl`),
     JSON.stringify({ t: now, id, player: rec.player, players: rec.players, mode: rec.mode, level: rec.level,
-      model: rec.model, n: moves.length, finished, winner, resigned: rec.resigned, moves }) + '\n');
+      model: rec.model, sides: rec.sides, n: moves.length, finished, winner, resigned: rec.resigned, moves }) + '\n');
   return rec;
 }
 
@@ -246,7 +277,8 @@ function adminList(res) {
     try {
       const g = JSON.parse(fs.readFileSync(path.join(GAMES_DIR, f), 'utf8'));
       out.push({ id: g.id, player: g.player, nickname: g.nickname, mode: g.mode, level: g.level,
-        createdAt: g.createdAt, updatedAt: g.updatedAt, moves: g.moves.length, maxMoves: g.maxMoves,
+        sides: g.sides, players: g.players,
+      createdAt: g.createdAt, updatedAt: g.updatedAt, moves: g.moves.length, maxMoves: g.maxMoves,
         finished: g.finished, winner: g.winner });
     } catch { /* 略過壞掉的檔案 */ }
   }

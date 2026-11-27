@@ -157,7 +157,8 @@ module.exports = function createRooms({ G, send, readBody, replay, storeGame, NA
     if (seat !== turn) return send(res, 409, { error: '還沒輪到你' });
     if (b.ply !== room.moves.length) return send(res, 409, { error: '棋局已更新，請重新整理' });
     const m = b.move;
-    const moves = room.moves.concat([m && { r: m.r, c: m.c, pull: m.pull ? { from: m.pull.from, to: m.pull.to } : null }]);
+    // 連線對局的每一手都是人下的（棋手不能使用電腦提示）
+    const moves = room.moves.concat([m && { r: m.r, c: m.c, pull: m.pull ? { from: { r: (m.pull.from || {}).r, c: (m.pull.from || {}).c }, to: { r: (m.pull.to || {}).r, c: (m.pull.to || {}).c } } : null, by: 'h' }]);
     let rep;
     try { rep = replay(moves); } catch (e) { return send(res, 400, { error: e.message }); }
     room.moves = moves;
