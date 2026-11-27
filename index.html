@@ -17,7 +17,23 @@
   }
   .wrap { max-width: 1060px; margin: 0 auto; padding: 16px; display: flex; gap: 20px; flex-wrap: wrap; }
   h1 { margin: 0 0 4px; font-size: 1.5rem; }
-  .boardBox { flex: 1 1 560px; max-width: 640px; }
+  .boardBox { flex: 1 1 560px; max-width: 680px; }
+  .boardRow { display: flex; gap: 8px; align-items: stretch; }
+  .boardRow #board { flex: 1; min-width: 0; }
+  .evalbar { width: 26px; flex: none; position: relative; background: #f4f4f4; border: 1px solid #777; border-radius: 4px; overflow: hidden; }
+  .evalfill { position: absolute; left: 0; right: 0; bottom: 0; background: #262626; transition: height .35s; }
+  .evaltxt { position: absolute; left: 0; right: 0; text-align: center; font-size: 10px; font-weight: 700; }
+  .evaltxt.top { top: 3px; color: #333; }
+  .evaltxt.bot { bottom: 3px; color: #fff; }
+  #graphBox { margin-top: 8px; margin-left: 34px; }
+  #graph { background: #fffaf2; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+  .review { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: #fff; border: 1px solid var(--border); font-size: .92rem; line-height: 1.5; }
+  .review table { border-collapse: collapse; width: 100%; margin-top: 4px; }
+  .review td { padding: 1px 4px; text-align: center; }
+  .review td:first-child { text-align: left; }
+  .badge { display: inline-block; min-width: 1.6em; padding: 0 4px; margin-left: 6px; border-radius: 4px; color: #fff; font-size: .75rem; text-align: center; }
+  .progress { height: 4px; background: #eee; border-radius: 2px; overflow: hidden; margin-top: 6px; }
+  .progress div { height: 100%; background: var(--accent); width: 0; }
   svg { width: 100%; height: auto; display: block; touch-action: manipulation; user-select: none; }
   .panel {
     flex: 1 1 300px; background: var(--panel); border: 1px solid var(--border);
@@ -45,6 +61,12 @@
   .legend { font-size: .85rem; color: var(--muted); margin-top: 8px; line-height: 1.6; }
   .hist { max-height: 160px; overflow: auto; font-family: ui-monospace, monospace; font-size: .82rem; background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; margin-top: 8px; }
   .cell { cursor: pointer; }
+  .nav { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
+  .nav button { padding: 4px 10px; }
+  .nav span { flex: 1; text-align: center; font-size: .9rem; color: var(--muted); }
+  .hist div { padding: 1px 4px; border-radius: 4px; cursor: pointer; }
+  .hist div:hover { background: #f3ead9; }
+  .hist div.cur { background: #f1c40f55; font-weight: 600; }
   .row { display: flex; align-items: center; gap: 8px; font-size: .92rem; margin: 6px 0; }
   .row span { min-width: 2.5em; }
   select { font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border); background: #fff; }
@@ -55,7 +77,17 @@
 <div class="wrap">
   <div class="boardBox">
     <h1>對稱棋</h1>
-    <svg id="board" viewBox="0 0 640 640" aria-label="棋盤"></svg>
+    <div class="boardRow">
+      <div class="evalbar" id="evalbar" title="黑方勝率估計">
+        <div class="evalfill" id="evalfill" style="height:50%"></div>
+        <span class="evaltxt top" id="evalW"></span>
+        <span class="evaltxt bot" id="evalB"></span>
+      </div>
+      <svg id="board" viewBox="0 0 640 640" aria-label="棋盤"></svg>
+    </div>
+    <div id="graphBox" hidden>
+      <svg id="graph" viewBox="0 0 640 120" aria-label="勝率走勢"></svg>
+    </div>
   </div>
   <div class="panel">
     <div class="turn" id="turn"></div>
@@ -89,11 +121,28 @@
     </div>
     <label><input type="checkbox" id="optAxes" checked> 顯示對稱軸</label>
     <label><input type="checkbox" id="optHint" checked> 標示不能下的格子</label>
+    <label><input type="checkbox" id="optLiveEval"> 對局中即時顯示勝率</label>
+    <div class="btns">
+      <button id="btnAnalyze">分析這局</button>
+    </div>
+    <div class="progress" id="progress" hidden><div></div></div>
+    <div class="review" id="review" hidden></div>
+    <div class="nav">
+      <button id="navFirst" title="開局（Home）">⏮</button>
+      <button id="navPrev" title="上一手（←）">◀</button>
+      <span id="navLabel"></span>
+      <button id="navNext" title="下一手（→）">▶</button>
+      <button id="navLast" title="目前局面（End）">⏭</button>
+    </div>
+    <div class="btns" id="viewBtns" hidden>
+      <button id="btnLive">回到目前局面</button>
+      <button id="btnBranch">從這裡重下</button>
+    </div>
+    <div class="hist" id="hist"></div>
     <div class="legend">
       綠點：拉動後合法的落點（數字為步數）；紅點：會違反規則 4；黃點「?」：多顆棋子可拉到同一格，需先點選棋子。<br>
       橘色圈：可被拉的棋子，點它可只顯示它的落點。×：該格無任何合法下法。
     </div>
-    <div class="hist" id="hist"></div>
     <details>
       <summary>規則</summary>
       <ol>
@@ -123,6 +172,93 @@
   const NS = 'http://www.w3.org/2000/svg';
 
   let state, history, pending, legal, winner, thinking = false, aiTimer = null;
+  let view = null; // null = 目前局面；k = 瀏覽第 k 手下完後的局面（0 = 開局）
+  const positions = () => history.concat([state]);
+
+  // ---------- 勝率評估（以 state 物件為鍵，悔棋／重下時仍可沿用） ----------
+  const ANALYSIS_K2 = 16;
+  const evalCache = new WeakMap();
+  let analyzing = false;
+  function evalState(st) {
+    let e = evalCache.get(st);
+    if (e) return e;
+    const res = AI.chooseMove(st.board, st.turn, { k2: ANALYSIS_K2 });
+    if (!res.move) e = { pBlack: st.turn === BLACK ? 0 : 1, terminal: true };
+    else {
+      const v = Math.min(1, Math.max(0, res.value));
+      e = { pBlack: st.turn === BLACK ? v : 1 - v, best: AI.toOption(res.move), win: res.win };
+    }
+    evalCache.set(st, e);
+    return e;
+  }
+  const sameMove = (a, b) => a && b && a.r === b.r && a.c === b.c &&
+    (!a.pull ? !b.pull : !!b.pull && a.pull.from.r === b.pull.from.r && a.pull.from.c === b.pull.from.c &&
+      a.pull.to.r === b.pull.to.r && a.pull.to.c === b.pull.to.c);
+  const CLS = {
+    best: { name: '最佳', sym: '★', color: '#2f7d5b' },
+    good: { name: '佳', sym: '✓', color: '#6aa84f' },
+    inacc: { name: '不精確', sym: '?!', color: '#d4a017' },
+    mistake: { name: '失誤', sym: '?', color: '#e67e22' },
+    blunder: { name: '大失誤', sym: '??', color: '#c0392b' },
+    kill: { name: '一步殺', sym: '!!', color: '#8e44ad' },
+    missed: { name: '錯失一步殺', sym: '??', color: '#c0392b' },
+  };
+  // 第 k 手（1 起算）的評價；需要前後兩個局面都已評估
+  function classify(k) {
+    const ps = positions();
+    if (k < 1 || k >= ps.length) return null;
+    const before = evalCache.get(ps[k - 1]), after = evalCache.get(ps[k]);
+    if (!before || !after) return null;
+    const mover = ps[k - 1].turn;
+    const vb = mover === BLACK ? before.pBlack : 1 - before.pBlack;
+    const va = mover === BLACK ? after.pBlack : 1 - after.pBlack;
+    const loss = Math.max(0, vb - va);
+    let key;
+    if (after.terminal) key = 'kill';
+    else if (before.win) key = 'missed';
+    else if (sameMove(before.best, ps[k].last)) key = 'best';
+    else if (loss < 0.03) key = 'good';
+    else if (loss < 0.08) key = 'inacc';
+    else if (loss < 0.18) key = 'mistake';
+    else key = 'blunder';
+    return { key, ...CLS[key], mover, vb, va, loss, better: before.best };
+  }
+  // 類似 chess.com 的準確度：由勝率損失換算
+  const accuracyOf = (loss) => Math.max(0, Math.min(100, 103.1668 * Math.exp(-0.04354 * loss * 100) - 3.1669));
+  function fullyAnalyzed() {
+    return positions().every((st) => evalCache.has(st));
+  }
+  function analyzeGame(done) {
+    if (!aiReady || analyzing) return;
+    const ps = positions();
+    let i = 0;
+    analyzing = true;
+    $('progress').hidden = false;
+    const chunk = () => {
+      const t0 = performance.now();
+      while (i < ps.length && performance.now() - t0 < 40) evalState(ps[i++]);
+      $('progress').firstElementChild.style.width = `${(100 * i) / ps.length}%`;
+      if (i < ps.length) { setTimeout(chunk, 0); return; }
+      analyzing = false;
+      $('progress').hidden = true;
+      if (done) done();
+      render();
+    };
+    setTimeout(chunk, 0);
+  }
+  function maybeLiveEval() {
+    if (!aiReady || !$('optLiveEval').checked || evalCache.has(state)) return;
+    setTimeout(() => { evalState(state); render(); }, 30);
+  }
+  const viewing = () => view !== null && view < state.moves.length;
+  function setView(k) {
+    const n = state.moves.length;
+    view = k === null || k >= n ? null : Math.max(0, k);
+    pending = null;
+    if (viewing()) setMsg(`瀏覽第 ${view} 手（共 ${n} 手）。按「回到目前局面」繼續下棋，或「從這裡重下」。`);
+    else if (!winner && !thinking) setMsg(`請${NAME[state.turn]}方點選空格下子。`);
+    render();
+  }
   const AI = window.SymGoAI;
   const aiReady = !!(AI && window.SYMGO_MODEL);
   function aiSide(p) {
@@ -145,6 +281,7 @@
     history = [];
     pending = null;
     winner = null;
+    view = null;
     cancelAI();
     startTurn();
   }
@@ -181,7 +318,14 @@
     legal = G.legalCells(state.board, state.turn, opt().pierce);
     if (!legal.some((x) => x)) {
       winner = G.other(state.turn);
-      setMsg(`${NAME[state.turn]}方無法維持規則 4（沒有任何合法下法），${NAME[winner]}方獲勝！`, 'win');
+      setMsg(`${NAME[state.turn]}方無法維持規則 4（沒有任何合法下法），${NAME[winner]}方獲勝！` +
+        (aiReady ? '正在分析這局…' : ''), 'win');
+      if (aiReady) {
+        const w = winner;
+        analyzeGame(() => {
+          if (winner === w) setMsg(`${NAME[w]}方獲勝！分析完成：點棋譜或用 ⏮ ◀ ▶ 回放，下方有勝率走勢與每手評價。`, 'win');
+        });
+      }
     } else if (aiTurn()) {
       scheduleAI();
       return;
@@ -189,6 +333,7 @@
       setMsg(`請${NAME[state.turn]}方點選空格下子。`);
     }
     startTurn.keepMsg = false;
+    maybeLiveEval();
     render();
   }
 
@@ -203,6 +348,7 @@
   }
 
   function clickCell(r, c) {
+    if (viewing()) { setMsg('目前在瀏覽過去的局面，請先按「回到目前局面」或「從這裡重下」。', 'err'); return; }
     if (winner || thinking || aiTurn()) return;
     const b = state.board;
     if (pending) {
@@ -305,7 +451,8 @@
         rect.addEventListener('click', () => clickCell(r, c));
       }
 
-    const b = pending ? G.applyMove(state.board, pending.r, pending.c, state.turn, null) : state.board;
+    const shown = viewing() ? positions()[view] : state;
+    const b = pending ? G.applyMove(state.board, pending.r, pending.c, state.turn, null) : shown.board;
 
     // 皇后視野
     if (pending) {
@@ -323,7 +470,7 @@
     }
 
     // 不能下的格子
-    if (o.hint && !pending && !winner) {
+    if (o.hint && !pending && !winner && !viewing()) {
       for (let r = 0; r < N; r++)
         for (let c = 0; c < N; c++) {
           if (b[idx(r, c)] === EMPTY && !legal[idx(r, c)]) {
@@ -344,8 +491,8 @@
       }
 
     // 上一手標記
-    if (state.last && !pending) {
-      const { r, c, pull } = state.last;
+    if (shown.last && !pending) {
+      const { r, c, pull } = shown.last;
       if (pull) {
         el('line', {
           x1: (pull.from.c + 0.5) * S, y1: (pull.from.r + 0.5) * S,
@@ -356,6 +503,22 @@
           fill: 'none', stroke: '#d35400', 'stroke-width': 2, 'pointer-events': 'none' });
       }
       el('circle', { cx: (c + 0.5) * S, cy: (r + 0.5) * S, r: S * 0.12, fill: '#e74c3c', 'pointer-events': 'none' });
+    }
+
+    // 電腦建議的下一手（回放或對局結束時）
+    const se = aiReady && !pending && (viewing() || winner) ? evalCache.get(shown) : null;
+    if (se && se.best) {
+      const { r, c, pull } = se.best;
+      if (pull) {
+        el('line', {
+          x1: (pull.from.c + 0.5) * S, y1: (pull.from.r + 0.5) * S, x2: (pull.to.c + 0.5) * S, y2: (pull.to.r + 0.5) * S,
+          stroke: '#2f7d5b', 'stroke-width': 3, 'stroke-dasharray': '6 4', opacity: .85, 'pointer-events': 'none',
+        });
+        el('circle', { cx: (pull.to.c + 0.5) * S, cy: (pull.to.r + 0.5) * S, r: S * 0.16, fill: '#2f7d5b',
+          opacity: .85, 'pointer-events': 'none' });
+      }
+      el('circle', { cx: (c + 0.5) * S, cy: (r + 0.5) * S, r: S * 0.4, fill: shown.turn === BLACK ? 'rgba(0,0,0,.25)' : 'rgba(255,255,255,.55)',
+        stroke: '#2f7d5b', 'stroke-width': 3, 'stroke-dasharray': '5 3', 'pointer-events': 'none' });
     }
 
     // 對稱軸
@@ -448,12 +611,96 @@
       ty.textContent = i + 1;
     }
 
-    renderPanel(b);
+    renderPanel(b, shown);
+    renderEval(shown);
   }
 
-  function renderPanel(b) {
-    const t = state.turn;
-    $('turn').innerHTML = winner
+  function renderEval(shown) {
+    const e = aiReady ? evalCache.get(shown) : null;
+    const bar = $('evalbar');
+    bar.style.opacity = e ? 1 : 0.35;
+    const pb = e ? e.pBlack : 0.5;
+    $('evalfill').style.height = `${pb * 100}%`;
+    $('evalB').textContent = e ? Math.round(pb * 100) : '';
+    $('evalW').textContent = e ? Math.round((1 - pb) * 100) : '';
+
+    // 勝率走勢圖
+    const ps = positions();
+    const n = ps.length - 1, k = viewing() ? view : n;
+    const known = ps.map((st) => evalCache.get(st));
+    const gb = $('graphBox'), g = $('graph');
+    const count = known.filter(Boolean).length;
+    gb.hidden = !aiReady || count < 2;
+    if (gb.hidden) { renderReview(shown); return; }
+    g.innerHTML = '';
+    const W = 640, Hh = 120, X = (i) => (n ? (i / n) * W : 0), Y = (p) => (1 - p) * Hh;
+    const ge = (tag, attrs) => el(tag, attrs, g);
+    ge('rect', { x: 0, y: 0, width: W, height: Hh, fill: '#f7f7f7' });
+    let d = '', started = false;
+    known.forEach((e2, i) => { if (e2) { d += `${started ? 'L' : 'M'}${X(i)},${Y(e2.pBlack)}`; started = true; } });
+    const firstI = known.findIndex(Boolean), lastI = known.length - 1 - [...known].reverse().findIndex(Boolean);
+    ge('path', { d: `${d}L${X(lastI)},${Hh}L${X(firstI)},${Hh}Z`, fill: '#2b2b2b' });
+    ge('path', { d, fill: 'none', stroke: '#888', 'stroke-width': 1 });
+    ge('line', { x1: 0, y1: Hh / 2, x2: W, y2: Hh / 2, stroke: '#c9a227', 'stroke-width': 1, 'stroke-dasharray': '4 4' });
+    for (let i = 1; i <= n; i++) {
+      const cl = classify(i);
+      if (cl && ['mistake', 'blunder', 'missed', 'kill'].includes(cl.key))
+        ge('circle', { cx: X(i), cy: Y(known[i].pBlack), r: 4, fill: cl.color, stroke: '#fff', 'stroke-width': 1 });
+    }
+    ge('line', { x1: X(k), y1: 0, x2: X(k), y2: Hh, stroke: '#2980b9', 'stroke-width': 2 });
+    g.onclick = (ev) => {
+      const rect = g.getBoundingClientRect();
+      setView(Math.round(((ev.clientX - rect.left) / rect.width) * n));
+    };
+    renderReview(shown);
+  }
+
+  function renderReview(shown) {
+    const box = $('review');
+    const ps = positions();
+    const n = ps.length - 1, k = viewing() ? view : n;
+    if (!aiReady || (!viewing() && !winner && !$('optLiveEval').checked) || !evalCache.get(shown)) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const e = evalCache.get(shown);
+    let html = `<b>黑方勝率 ${Math.round(e.pBlack * 100)}%</b>（白方 ${Math.round((1 - e.pBlack) * 100)}%）`;
+    const cl = classify(k);
+    if (cl) {
+      html += `<br>第 ${k} 手 ${state.moves[k - 1]}：<span class="badge" style="background:${cl.color}">${cl.sym} ${cl.name}</span>` +
+        `<br>${NAME[cl.mover]}方勝率 ${Math.round(cl.vb * 100)}% → ${Math.round(cl.va * 100)}%`;
+      if (!['best', 'kill'].includes(cl.key) && cl.better) html += `；較佳：${moveDesc(cl.mover, cl.better)}`;
+    }
+    if (e.terminal) html += `<br>${NAME[shown.turn]}方無棋可下。`;
+    else if (e.best && (viewing() || winner)) html += `<br><span style="color:#2f7d5b">綠色虛線：電腦建議的下一手 ${moveDesc(shown.turn, e.best)}${e.win ? '（一步殺）' : ''}</span>`;
+    // 全局統計
+    if (fullyAnalyzed() && n > 0) {
+      const stat = { [BLACK]: { acc: [], cnt: {} }, [WHITE]: { acc: [], cnt: {} } };
+      for (let i = 1; i <= n; i++) {
+        const c2 = classify(i);
+        if (!c2) continue;
+        stat[c2.mover].acc.push(accuracyOf(c2.loss));
+        stat[c2.mover].cnt[c2.key] = (stat[c2.mover].cnt[c2.key] || 0) + 1;
+      }
+      const avg = (a) => (a.length ? (a.reduce((x, y) => x + y, 0) / a.length).toFixed(1) : '—');
+      html += '<table><tr><td></td><td>黑</td><td>白</td></tr>' +
+        `<tr><td>準確度</td><td><b>${avg(stat[BLACK].acc)}</b></td><td><b>${avg(stat[WHITE].acc)}</b></td></tr>`;
+      for (const key of ['kill', 'best', 'good', 'inacc', 'mistake', 'blunder', 'missed']) {
+        const a = stat[BLACK].cnt[key] || 0, b2 = stat[WHITE].cnt[key] || 0;
+        if (!a && !b2) continue;
+        html += `<tr><td><span class="badge" style="background:${CLS[key].color};margin:0 4px 0 0">${CLS[key].sym}</span>${CLS[key].name}</td><td>${a}</td><td>${b2}</td></tr>`;
+      }
+      html += '</table>';
+    }
+    box.innerHTML = html;
+  }
+
+  function renderPanel(b, shown) {
+    const t = shown.turn;
+    $('turn').innerHTML = viewing()
+      ? `<span class="stone ${t === BLACK ? 'b' : 'w'}"></span> 瀏覽中：第 ${view} 手後，輪到${NAME[t]}方`
+      : winner
       ? `<span class="stone ${winner === BLACK ? 'b' : 'w'}"></span> ${NAME[winner]}方獲勝`
       : `<span class="stone ${t === BLACK ? 'b' : 'w'}"></span> 輪到${NAME[t]}方`;
     const rows = [];
@@ -468,13 +715,62 @@
     $('btnNoPull').disabled = !pending || !noPull.ok;
     $('btnNoPull').title = pending && !noPull.ok ? noPull.reason : '';
     $('btnCancel').disabled = !pending;
-    $('btnHintAI').disabled = !aiReady || !!winner || thinking || aiTurn();
-    $('btnUndo').disabled = history.length === 0 && !pending;
-    $('hist').innerHTML = state.moves.length
-      ? state.moves.map((m, i) => `${i + 1}. ${m}`).join('<br>')
-      : '<span style="color:#999">尚無棋步</span>';
-    $('hist').scrollTop = $('hist').scrollHeight;
+    $('btnHintAI').disabled = !aiReady || !!winner || thinking || aiTurn() || viewing();
+    $('btnUndo').disabled = (history.length === 0 && !pending) || viewing();
+    const n = state.moves.length, cur = viewing() ? view : n;
+    $('navLabel').textContent = viewing() ? `第 ${view} / ${n} 手` : `共 ${n} 手`;
+    $('navFirst').disabled = $('navPrev').disabled = cur === 0;
+    $('navNext').disabled = $('navLast').disabled = cur === n;
+    $('viewBtns').hidden = !viewing();
+    const hist = $('hist');
+    hist.innerHTML = '';
+    const histRows = [{ k: 0, text: '0. 開局' }].concat(state.moves.map((m, i) => ({ k: i + 1, text: `${i + 1}. ${m}` })));
+    if (!n) histRows.push({ k: null, text: '尚無棋步' });
+    for (const row of histRows) {
+      const d = document.createElement('div');
+      d.textContent = row.text;
+      const cl = row.k ? classify(row.k) : null;
+      if (cl && cl.key !== 'good') {
+        const bd = document.createElement('span');
+        bd.className = 'badge';
+        bd.style.background = cl.color;
+        bd.textContent = cl.sym;
+        bd.title = cl.name;
+        d.appendChild(bd);
+      }
+      if (row.k === null) { d.style.color = '#999'; d.style.cursor = 'default'; }
+      else {
+        if (row.k === cur) d.className = 'cur';
+        d.addEventListener('click', () => setView(row.k));
+      }
+      hist.appendChild(d);
+    }
+    const curEl = hist.querySelector('.cur');
+    if (curEl) {
+      // 讓目前這手保持在可視範圍內
+      const top = curEl.offsetTop - hist.offsetTop;
+      if (top < hist.scrollTop || top > hist.scrollTop + hist.clientHeight - curEl.offsetHeight)
+        hist.scrollTop = top - hist.clientHeight / 2;
+    }
   }
+
+  const step = (d) => setView((viewing() ? view : state.moves.length) + d);
+  $('navFirst').addEventListener('click', () => setView(0));
+  $('navPrev').addEventListener('click', () => step(-1));
+  $('navNext').addEventListener('click', () => step(1));
+  $('navLast').addEventListener('click', () => setView(null));
+  $('btnLive').addEventListener('click', () => setView(null));
+  $('btnBranch').addEventListener('click', () => {
+    if (!viewing()) return;
+    cancelAI();
+    const k = view;
+    state = positions()[k];
+    history = history.slice(0, k);
+    view = null;
+    winner = null;
+    pending = null;
+    startTurn();
+  });
 
   $('btnNoPull').addEventListener('click', () => {
     if (!pending) return;
@@ -512,13 +808,24 @@
   if (!aiReady) {
     $('optMode').value = 'pvp';
     $('optMode').disabled = $('optLevel').disabled = $('btnHintAI').disabled = true;
+    $('btnAnalyze').disabled = $('optLiveEval').disabled = true;
+    $('evalbar').hidden = true;
     $('optMode').title = '找不到 model.js / ai.js，只能雙人對戰';
   }
   $('btnNew').addEventListener('click', newGame);
+  $('btnAnalyze').addEventListener('click', () => analyzeGame(() => {
+    if (!viewing() && !winner) setMsg('分析完成：點棋譜或用 ⏮ ◀ ▶ 查看每一手的勝率變化與評價。');
+  }));
+  $('optLiveEval').addEventListener('change', () => { maybeLiveEval(); render(); });
   $('optAxes').addEventListener('change', render);
   $('optHint').addEventListener('change', render);
   document.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
     if (e.key === 'Escape' && pending) $('btnCancel').click();
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); step(1); }
+    else if (e.key === 'Home') { e.preventDefault(); setView(0); }
+    else if (e.key === 'End') { e.preventDefault(); setView(null); }
   });
 
   newGame();
